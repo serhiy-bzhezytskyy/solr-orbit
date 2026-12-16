@@ -92,7 +92,23 @@ OPENSEARCH_TO_SOLR_TYPES = {
 
     # Spatial
     "geo_point": "location_rpt",    # LatLonPointSpatialField with docValues filters exactly like OpenSearch's geo_point
+    "geo_shape": "location_rpt",    # a shape given as WKT; the query side reads polygons with JTS when the workload has one
 }
+
+# The field type a ``geo_shape`` field is written as. ``rpt``: the prefix-tree type of a point, whose grid cells answer with a
+# superset for a line or a polygon (detail follows ``distErrPct`` x the shape's own size). ``rptg``: the same grid, with the geometry
+# kept in doc values and checked, so the answer is exact; it reads that geometry through Spatial4j's JTS codec, which a JTS newer
+# than 1.18.0 does not match (Spatial4j 0.8, the version Solr 10 ships, implements ``InStream.read`` as ``void``).
+SHAPE_FIELD_TYPES = {"rpt": "location_rpt", "rptg": "location_rptg"}
+_shape_field_type = SHAPE_FIELD_TYPES["rpt"]
+
+
+def set_shape_field_type(name: str) -> None:
+    """Choose the field type of every ``geo_shape`` field: a key of ``SHAPE_FIELD_TYPES``."""
+    global _shape_field_type
+    if name not in SHAPE_FIELD_TYPES:
+        raise ValueError(f"shape field type must be one of {sorted(SHAPE_FIELD_TYPES)}, not {name!r}")
+    _shape_field_type = SHAPE_FIELD_TYPES[name]
 
 
 # The field Solr fills with the path of a child document (`/answers#0`), and the type that does it.
@@ -282,6 +298,8 @@ def translate_opensearch_mapping(properties: Dict[str, Any], _path_prefix: str =
         vector_type = _dense_vector_type(field_name, field_config) if os_type == "knn_vector" else None
         if vector_type:
             solr_type = _dense_vector_type_name(vector_type)
+        if os_type == "geo_shape":
+            solr_type = _shape_field_type
         if not solr_type:
             logger.warning(
                 f"Field '{field_name}' has unsupported type '{os_type}', "
@@ -450,6 +468,13 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
                                f'docValues="false" multiValued="true" />\n\n')
 
     # Complete schema XML
+    rptg_xml = ""
+    if any(config["type"] == SHAPE_FIELD_TYPES["rptg"] for config in field_defs.values()):
+        # The geometry is kept in doc values and checked, so the grid is only for speed: the type's own default distErrPct is 0.15.
+        rptg_xml = ('\n  <!-- Spatial: a shape, checked against its stored geometry; needs JTS 1.18.0 or older with Spatial4j 0.8 -->\n'
+                    '  <fieldType name="location_rptg" class="solr.RptWithGeometrySpatialField" spatialContextFactory="JTS" validationRule="repairBuffer0"\n'
+                    '             geo="true" maxDistErr="0.001" distanceUnits="kilometers" />\n')
+
     schema_xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
 <!--
   AUTO-GENERATED SCHEMA (OpenSearch → Solr translation)
@@ -498,6 +523,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
   <!-- Spatial: lat/lon point -->
   <fieldType name="location_rpt" class="solr.SpatialRecursivePrefixTreeFieldType"
              geo="true" distErrPct="0.025" maxDistErr="0.001" distanceUnits="kilometers" />
+{rptg_xml}
 
 {chr(10).join(["  <!-- Dense vector (from knn_vector) -->"] + vector_types_xml + [""]) if vector_types_xml else ""}  <!-- Fields -->
 {chr(10).join(fields_xml)}

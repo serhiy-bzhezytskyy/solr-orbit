@@ -473,6 +473,8 @@ _epoch_date_fields = {}
 _geo_point_fields = set()
 # geo_point fields that a geo_bounding_box or a geotile_grid reads: they get a LatLonPointSpatialField companion
 _geo_ll_fields = set()
+# True when a geo_polygon query is in the workload: the point field's type then reads shapes with JTS
+_has_geo_polygon = False
 _zoneless_date_fields = set()
 _coerced_integer_fields = set()
 _EPOCH_UNITS = ("epoch_second", "epoch_millis")
@@ -730,7 +732,7 @@ def is_already_converted(output_dir: str) -> bool:
     return os.path.isfile(os.path.join(output_dir, CONVERTED_MARKER))
 
 
-def convert_opensearch_workload(source_dir: str, output_dir: str, workload_params: dict | None = None) -> dict:
+def convert_opensearch_workload(source_dir: str, output_dir: str, workload_params: dict | None = None, shape_field_type: str = "rpt") -> dict:
     """
     Convert an OpenSearch Benchmark workload to a Solr-native workload.
 
@@ -746,6 +748,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     Args:
         source_dir: Path to the source OpenSearch workload directory
         output_dir: Path where the Solr workload will be written (created if absent)
+        shape_field_type: ``rpt`` (default) or ``rptg``, the Solr type of a ``geo_shape`` field (see ``schema.SHAPE_FIELD_TYPES``)
 
     Returns:
         Dict with:
@@ -756,6 +759,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _template_vars.clear()
     _template_vars.update(workload_params or {})
     _source_name[0] = os.path.basename(os.path.abspath(source_dir))
+    from .schema import set_shape_field_type
+    set_shape_field_type(shape_field_type)
     _renamed_operations.clear()
     _renamed_operations.update(_METRICS_OPERATIONS)
     _excluded_operations.clear()
@@ -780,6 +785,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
     _geo_ll_fields.clear()
+    global _has_geo_polygon
+    _has_geo_polygon = False
     _zoneless_date_fields.clear()
     _coerced_integer_fields.clear()
     _declared_collections.clear()
@@ -799,6 +806,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _epoch_date_fields.update(_collect_epoch_date_fields(rendered_workload, source_dir, issues))
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
     _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
+    _has_geo_polygon = _contains_key(rendered_workload, "geo_polygon") or _has_polygon_shape(rendered_workload)
     _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
     _coerced_integer_fields.update(_collect_coerced_integer_fields(rendered_workload, source_dir))
 
@@ -1073,8 +1081,30 @@ def _collect_coerced_integer_fields(rendered_workload: dict, source_dir: str) ->
     return found
 
 
+def _has_polygon_shape(node) -> bool:
+    """Whether a ``geo_shape`` query anywhere in the rendered workload asks with a polygon."""
+    if isinstance(node, dict):
+        shape = node.get("geo_shape")
+        if isinstance(shape, dict) and any(isinstance(v, dict) and isinstance(v.get("shape"), dict)
+                                           and str(v["shape"].get("type")).lower() == "polygon" for v in shape.values()):
+            return True
+        return any(_has_polygon_shape(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_polygon_shape(value) for value in node)
+    return False
+
+
+def _contains_key(node, key) -> bool:
+    """Whether a dict with this key is anywhere inside the rendered workload."""
+    if isinstance(node, dict):
+        return key in node or any(_contains_key(value, key) for value in node.values())
+    if isinstance(node, list):
+        return any(_contains_key(value, key) for value in node)
+    return False
+
+
 def _collect_geo_ll_fields(rendered_workload) -> set:
-    """Flattened names of the fields a ``geo_bounding_box`` query or a ``geotile_grid`` aggregation reads, anywhere in the workload."""
+    """Flattened names of the fields a ``geo_bounding_box`` or ``geo_distance`` query, or a ``geotile_grid`` or ``geo_distance`` aggregation, reads, anywhere in the workload."""
     found = set()
 
     def walk(node):
@@ -1085,6 +1115,13 @@ def _collect_geo_ll_fields(rendered_workload) -> set:
             grid = node.get("geotile_grid")
             if isinstance(grid, dict) and isinstance(grid.get("field"), str):
                 found.add(normalize_field_name(grid["field"]))
+            distance = node.get("geo_distance")
+            if isinstance(distance, dict):
+                if isinstance(distance.get("field"), str):
+                    found.add(normalize_field_name(distance["field"]))
+                else:
+                    found.update(normalize_field_name(name) for name in distance
+                                 if name not in ("distance", "distance_type", "validation_method", "ignore_unmapped"))
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -1627,6 +1664,9 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str,
         from . import query as _query
         set_range_fields(_query._range_fields | set(range_field_names(properties)))
     schema_xml = generate_schema_xml(field_defs, copy_fields=copy_fields, unique_key="id", name=collection_name)
+    if _has_geo_polygon:
+        schema_xml = schema_xml.replace('class="solr.SpatialRecursivePrefixTreeFieldType"',
+                                        'class="solr.SpatialRecursivePrefixTreeFieldType" spatialContextFactory="JTS" validationRule="repairBuffer0"')
     if companions:
         schema_xml = schema_xml.replace(
             "  <!-- Fields -->",
