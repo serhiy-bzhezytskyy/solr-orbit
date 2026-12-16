@@ -169,6 +169,11 @@ class ParamSource:
         :param workload:  The current workload definition
         :param params: A hash of all parameters that have been extracted for this operation.
         """
+        if params.get("index"):
+            raise exceptions.InvalidSyntax(
+                f"Operation parameter 'index' is not used by Solr Orbit, use 'collection' "
+                f"(operation '{kwargs.get('operation_name')}'). "
+                "To run an OpenSearch workload, convert it first with 'solr-orbit convert-workload'.")
         self.workload = workload
         self._params = params
         self.kwargs = kwargs
@@ -737,12 +742,12 @@ def bounds(total_docs, start_client_index, end_client_index, num_clients, includ
 
 def bulk_generator(readers, pipeline, original_params):
     bulk_id = 0
-    for index, type, batch in readers:
+    for collection, type, batch in readers:
         # each batch can contain of one or more bulks
         for docs_in_bulk, bulk in batch:
             bulk_id += 1
             bulk_params = {
-                "collection": index,
+                "collection": collection,
                 "type": type,
                 # For our implementation it's always present. Either the original source file already contains this line or the generator
                 # has added it.

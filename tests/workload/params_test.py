@@ -1523,6 +1523,25 @@ class SleepParamSourceTests(TestCase):
 
 
 class SearchParamSourceTests(TestCase):
+    def test_rejects_the_opensearch_name_for_the_target(self):
+        col1 = workload.Collection(name="coll1")
+
+        with self.assertRaisesRegex(exceptions.InvalidSyntax, r"'index' is not used by Solr Orbit, use 'collection'"):
+            params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
+                "index": "coll1",
+                "body": {"query": {"match_all": {}}}
+            }, operation_name="test_operation")
+
+    def test_an_empty_index_left_by_a_parameter_source_is_ignored(self):
+        col1 = workload.Collection(name="coll1")
+
+        source = params.SearchParamSource(workload=workload.Workload(name="unit-test", collections=[col1]), params={
+            "index": None,
+            "body": {"query": {"match_all": {}}}
+        })
+
+        self.assertEqual("coll1", source.params()["collection"])
+
     def test_passes_cache(self):
         col1 = workload.Collection(name="index1")
 

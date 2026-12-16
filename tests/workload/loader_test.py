@@ -2840,7 +2840,7 @@ class WorkloadSpecificationReaderTests(TestCase):
                 {
                     "name": "search",
                     "operation-type": "search",
-                    "index": "_all"
+                    "collection": "_all"
                 }
             ],
             "test_procedure": {
@@ -2872,7 +2872,7 @@ class WorkloadSpecificationReaderTests(TestCase):
                 {
                     "name": "search",
                     "operation-type": "search",
-                    "index": "_all"
+                    "collection": "_all"
                 }
             ],
             "test_procedure": {
@@ -2905,7 +2905,7 @@ class WorkloadSpecificationReaderTests(TestCase):
                 {
                     "name": "search",
                     "operation-type": "search",
-                    "index": "_all"
+                    "collection": "_all"
                 }
             ],
             "test_procedure": {
@@ -2945,7 +2945,7 @@ class WorkloadSpecificationReaderTests(TestCase):
                 {
                     "name": "search",
                     "operation-type": "search",
-                    "index": "_all"
+                    "collection": "_all"
                 }
             ],
             "test_procedure": {
