@@ -42,6 +42,8 @@ from solrorbit.conversion.workload_converter import (
     _setup_operation,
     _sort_indexes,
     _sampled_search,
+    _lucene_expression,
+    _painless_to_expression,
     convert_opensearch_workload,
     detect_workload_format_from_file,
     is_already_converted,
@@ -6168,3 +6170,268 @@ class TestSampledSearch(unittest.TestCase):
         self.assertEqual("sampled-search", op["operation-type"])
         self.assertEqual({"query": "alternatenames:street", "size": 100}, op["sample"])
         self.assertEqual([], skipped)
+
+
+class TestLuceneExpressions(unittest.TestCase):
+    """OpenSearch's lang "expression" becomes a function registered in the converted config set."""
+
+    UPSTREAM = "abs(ln(abs(doc['population']) + 1) + doc['location'].lon + doc['location'].lat) * _score"
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._expressions.clear()
+        wc._expression_geo_fields.clear()
+
+    def test_document_references_become_positional_arguments(self):
+        self.assertEqual(("abs(ln(abs($1) + 1) + $2 + $3)", ["population", "location_lon", "location_lat"], ["location"]),
+                         _lucene_expression(self.UPSTREAM))
+        self.assertEqual(("$1 * 2 + $1 + $2", ["a", "b"], []), _lucene_expression("doc['a'].value * 2 + doc[\"a\"] + doc['b']"))
+
+    def test_what_a_solr_expression_cannot_hold_is_not_translated(self):
+        for source in ("Math.log(doc['a'])", "params.x * doc['a']", "_score + doc['a']", "foo(doc['a'])", "1 + 2"):
+            self.assertIsNone(_lucene_expression(source), source)
+
+    def _convert(self, operations, mappings):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "index.json"), "w") as f:
+                json.dump({"mappings": {"properties": mappings}}, f)
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "c", "body": "index.json"}], "operations": operations, "challenges": []}, f)
+            convert_opensearch_workload(src, dst)
+            out = {}
+            for rel in ("workload.json", "configsets/c/solrconfig.xml", "configsets/c/schema.xml"):
+                with open(os.path.join(dst, rel)) as f:
+                    out[rel] = f.read()
+            return out
+
+    def test_the_operation_calls_a_function_the_config_set_registers(self):
+        op = {"name": "my-expression", "operation-type": "search", "body": {"query": {"function_score": {
+            "query": {"match_all": {}}, "functions": [{"script_score": {"script": {"source": self.UPSTREAM, "lang": "expression"}}}]}}}}
+        out = self._convert([op], {"population": {"type": "long"}, "location": {"type": "geo_point"}})
+        body = next(o for o in json.loads(out["workload.json"])["operations"] if o["name"] == "my-expression")["body"]
+        self.assertEqual({"query": "{!func}custom_func_my_expression(population,location_lon,location_lat)"}, body)
+        solrconfig = out["configsets/c/solrconfig.xml"]
+        self.assertIn('<valueSourceParser name="custom_func_my_expression" class="solr.ExpressionValueSourceParser">', solrconfig)
+        self.assertIn('<str name="expression">abs(ln(abs($1) + 1) + $2 + $3)</str>', solrconfig)
+        self.assertIn('<str name="source">location</str><str name="dest">location_lat</str>', solrconfig)
+        self.assertIn('<updateRequestProcessorChain name="geo-split" default="true">', solrconfig)
+        self.assertIn('<field name="location_lon" type="pdouble" indexed="false" stored="false" docValues="true" />', out["configsets/c/schema.xml"])
+
+    def test_an_expression_with_a_comparison_leaves_the_config_set_well_formed(self):
+        import xml.etree.ElementTree as ET
+        source = "doc['population'].value < 1000 && doc['population'].value > 10 ? 1 : 2"
+        op = {"name": "my-expression", "operation-type": "search", "body": {"query": {"function_score": {
+            "query": {"match_all": {}}, "functions": [{"script_score": {"script": {"source": source, "lang": "expression"}}}]}}}}
+        out = self._convert([op], {"population": {"type": "long"}})
+        ET.fromstring(out["configsets/c/solrconfig.xml"])
+        self.assertIn('<str name="expression">$1 &lt; 1000 &amp;&amp; $1 &gt; 10 ? 1 : 2</str>', out["configsets/c/solrconfig.xml"])
+
+    def test_a_method_call_or_a_java_literal_is_not_expression_syntax(self):
+        for source in ("doc['a'].get(1)", "doc['a'].value.intValue()", "doc['a'].size()", "doc['a'] * 10L", "doc['a'] * 1.5f"):
+            self.assertIsNone(_lucene_expression(source), source)
+        self.assertIsNotNone(_lucene_expression("doc['a'] * 1.5 + 10"))
+
+    def test_over_a_scoring_query_the_inner_score_is_an_argument(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._setup["collection"] = "c"
+        inner = {"range": {"population": {"gte": 1000}}}
+        fs = {"function_score": {"query": inner, "boost_mode": "sum",
+                                 "functions": [{"script_score": {"script": {"source": self.UPSTREAM, "lang": "expression"}}}]}}
+        parts = wc._expression_query("e", fs)
+        self.assertEqual("{!func}sum(query($qq),custom_func_e(query($qq),population,location_lon,location_lat))", parts["query"])
+        self.assertEqual(["{!query v=$qq}"], parts["filter"])
+        self.assertEqual({"qq": "population:[1000 TO *]"}, parts["params"])
+        self.assertEqual(("abs(ln(abs($2) + 1) + $3 + $4) * $1", ["query($qq)", "population", "location_lon", "location_lat"]), wc._expressions["custom_func_e"])
+
+    def test_each_boost_mode_combines_the_scores_as_opensearch_does(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._setup["collection"] = "c"
+        expected = {"multiply": "product(query($qq),{f})", "replace": "{f}", "sum": "sum(query($qq),{f})",
+                    "avg": "div(sum(query($qq),{f}),2)", "max": "max(query($qq),{f})", "min": "min(query($qq),{f})"}
+        for mode, form in expected.items():
+            fs = {"function_score": {"query": {"range": {"population": {"gte": 1}}}, "boost_mode": mode,
+                                     "functions": [{"script_score": {"script": {"source": "doc['a'] * _score", "lang": "expression"}}}]}}
+            self.assertEqual("{!func}" + form.format(f="custom_func_m(query($qq),a)"), wc._expression_query("m", fs)["query"], mode)
+
+    def test_an_inner_query_the_converter_cannot_translate_is_refused(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._setup["collection"] = "c"
+        fs = {"function_score": {"query": {"constant_score": {"filter": {"match_all": {}}}},
+                                 "functions": [{"script_score": {"script": {"source": "doc['a'] * _score", "lang": "expression"}}}]}}
+        with self.assertRaises(ValueError):
+            wc._expression_query("x", fs)
+
+    def _search(self, name, body):
+        from solrorbit.conversion import workload_converter as wc
+        wc._setup["collection"] = "c"
+        wc._excluded_operations.clear()
+        op = {"name": name, "operation-type": "search", "body": body}
+        skipped = []
+        return op, wc._convert_operation(op, [], skipped, "", ""), skipped
+
+    def _score_query(self, inner, boost_mode=None):
+        fs = {"query": inner, "functions": [{"script_score": {"script": {"source": "doc['a'] * _score", "lang": "expression"}}}]}
+        if boost_mode:
+            fs["boost_mode"] = boost_mode
+        return {"function_score": fs}
+
+    def test_a_clause_of_the_inner_query_that_would_be_dropped_leaves_the_operation_out(self):
+        inner = {"bool": {"must": [{"match": {"t": "a"}}, {"prefix": {"t": "b"}}]}}
+        _, kept, skipped = self._search("scored", {"query": self._score_query(inner)})
+        self.assertFalse(kept)
+        self.assertEqual(1, len(skipped))
+
+    def test_an_aggregation_beside_the_expression_is_not_dropped_silently(self):
+        body = {"query": self._score_query({"match_all": {}}), "size": 0, "aggs": {"x": {"percentiles": {"field": "a"}}}}
+        _, kept, _skipped = self._search("scored-aggs", body)
+        self.assertFalse(kept)
+
+    def test_boost_mode_applies_over_match_all_too(self):
+        for mode, form in (("multiply", "{!func}custom_func_m(a)"), ("replace", "{!func}custom_func_m(a)"),
+                           ("sum", "{!func}sum(1,custom_func_m(a))"), ("max", "{!func}max(1,custom_func_m(a))")):
+            op, kept, _ = self._search("m", {"query": self._score_query({"match_all": {}}, mode)})
+            self.assertTrue(kept, mode)
+            self.assertEqual(form, op["body"]["query"], mode)
+
+    def test_two_operations_whose_names_spell_alike_keep_their_own_expressions(self):
+        from solrorbit.conversion import workload_converter as wc
+        wc._expressions.clear()
+        first, _, _ = self._search("a-b", {"query": {"function_score": {"query": {"match_all": {}}, "functions": [
+            {"script_score": {"script": {"source": "doc['a'] + 1", "lang": "expression"}}}]}}})
+        second, _, _ = self._search("a_b", {"query": {"function_score": {"query": {"match_all": {}}, "functions": [
+            {"script_score": {"script": {"source": "doc['a'] + 2", "lang": "expression"}}}]}}})
+        self.assertNotEqual(first["body"]["query"], second["body"]["query"])
+        self.assertEqual({"custom_func_a_b": ("$1 + 1", ["a"]), "custom_func_a_b_2": ("$1 + 2", ["a"])}, wc._expressions)
+
+    def test_without_expressions_the_config_set_is_unchanged(self):
+        op = {"name": "s", "operation-type": "search", "body": {"query": {"match_all": {}}}}
+        out = self._convert([op], {"location": {"type": "geo_point"}})
+        self.assertNotIn("valueSourceParser", out["configsets/c/solrconfig.xml"])
+        self.assertNotIn("geo-split", out["configsets/c/solrconfig.xml"])
+        self.assertNotIn("location_lat", out["configsets/c/schema.xml"])
+
+
+
+class TestExpressionsAreWrittenEscaped(unittest.TestCase):
+    def test_the_expression_and_the_geo_field_names_are_escaped_in_the_config_set(self):
+        import xml.etree.ElementTree as ET
+        from solrorbit.conversion import workload_converter as wc
+        wc._expressions.clear()
+        wc._expression_geo_fields.clear()
+        wc._setup["collection"] = "c"
+        wc._expressions["custom_func_x"] = ("$1 < 3 && $2 > 1", ["a", "b"])
+        wc._expression_geo_fields.append("g&h")
+        with tempfile.TemporaryDirectory() as out:
+            conf = os.path.join(out, "configsets", "c")
+            os.makedirs(conf)
+            with open(os.path.join(conf, "solrconfig.xml"), "w") as f:
+                f.write("<config></config>")
+            with open(os.path.join(conf, "schema.xml"), "w") as f:
+                f.write("<schema></schema>")
+            wc._add_expressions_to_configset(out)
+            with open(os.path.join(conf, "solrconfig.xml")) as f:
+                text = f.read()
+        ET.fromstring(text)
+        self.assertIn("$1 &lt; 3 &amp;&amp; $2 &gt; 1", text)
+        self.assertIn("g&amp;h", text)
+        wc._expressions.clear()
+        wc._expression_geo_fields.clear()
+class TestPainlessScripts(unittest.TestCase):
+    """The four Painless scripts of geonames become Lucene expressions that compute the same number."""
+
+    STATIC = "Math.abs(Math.log(Math.abs((int)((List)doc.population).get(0)) + 1) + (double)(doc.location.lon) * (double)(doc.location.lat))/_score"
+    DYNAMIC = "Math.abs(Math.log(Math.abs(doc['population'].value) + 1) + doc['location'].lon * doc['location'].lat)/_score"
+    GAUSS = "decayGeoGauss(params.origin, params.scale, params.offset, params.decay, doc['location'].value)"
+    GAUSS_PARAMS = {"origin": "52.37, 4.8951", "scale": "500km", "offset": "0km", "decay": 0.1}
+
+    def test_an_integer_cast_is_carried_over_a_field_of_an_integer_type_only(self):
+        from solrorbit.conversion.workload_converter import _painless_to_expression
+        self.assertIsNotNone(_painless_to_expression("(int)doc['population'].value * 2"))
+        self.assertIsNone(_painless_to_expression("(int)doc['price'].value * 2"))  # a double: the cast truncates it
+        self.assertIsNone(_painless_to_expression("(int)doc['unknown'].value * 2"))
+
+    def test_a_decimal_literal_elsewhere_does_not_license_an_integer_division(self):
+        from solrorbit.conversion.workload_converter import _painless_to_expression
+        for source in ("doc['population'].value / doc['a'].value + 0.5", "(doc['population'].value + 1) / 2 * 1.0"):
+            self.assertIsNone(_painless_to_expression(source), source)
+        for source in ("doc['population'].value / 2.0", "1.0 / doc['population'].value", "(double)doc['population'].value / 3"):
+            self.assertIsNotNone(_painless_to_expression(source), source)
+
+    def test_integer_arithmetic_of_painless_is_not_carried_over_as_floating_point(self):
+        from solrorbit.conversion.workload_converter import _painless_to_expression
+        for source in ("doc['a'].value / 3", "doc['a'].value % 2", "(int)(doc['a'].value / 3.0)", "1 / 3 * doc['a'].value",
+                       "(long)(Math.log(doc['a'].value))"):
+            self.assertIsNone(_painless_to_expression(source), source)
+        for source in ("doc['a'].value / 3.0", "(double)doc['a'].value / 3", "(int)doc['a'].value * 2", "doc['a'].value * 2 / _score"):
+            self.assertIsNotNone(_painless_to_expression(source), source)
+
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        wc._expressions.clear()
+        wc._expression_geo_fields.clear()
+        wc._setup["collection"] = "geonames"
+        wc._field_types.clear()
+        wc._field_types.update({("geonames", "population"): "plong", ("geonames", "a"): "plong", ("geonames", "price"): "pdouble"})
+
+    def tearDown(self):
+        self.wc._expressions.clear()
+        self.wc._expression_geo_fields.clear()
+        self.wc._setup["collection"] = None
+
+    def _expression(self, source, params=None):
+        text = _painless_to_expression(source, params)
+        return text and _lucene_expression(text)[0]
+
+    def test_static_and_dynamic_typing_give_the_same_expression(self):
+        self.assertEqual("abs(ln(abs($1) + 1) + $2 * $3)", self._expression(self.DYNAMIC))
+        # the casts and the list access are gone; what they left behind are redundant parentheses
+        self.assertEqual("abs(ln(abs(($1)) + 1) + ($2) * ($3))", self._expression(self.STATIC))
+
+    def test_math_log10_and_arithmetic(self):
+        self.assertEqual("log10($1 * 1.2 + 2)", self._expression("Math.log10(doc['population'].value * 1.2 + 2)"))
+
+    def test_decay_geo_gauss_is_written_out_with_meters(self):
+        # exp(0.5 * d^2 / scaling) with scaling = 0.5 * scale^2 / ln(decay), d = max(0, distance - offset), in meters
+        self.assertEqual("exp(pow(max(0, haversinMeters(52.37, 4.8951, $1, $2) - 0.0), 2) * ln(0.1) / 250000000000.0)",
+                         self._expression(self.GAUSS, self.GAUSS_PARAMS))
+
+    def test_scripts_beyond_the_numeric_subset_are_refused(self):
+        for source in ("for (int i = 0; i < 3; i++) { }", "Math.random()", "def x = doc['a'].value; x", "new int[3]",
+                       "doc['a'].value; return 1", "params.missing + 1"):
+            self.assertIsNone(_painless_to_expression(source, {}), source)
+
+    def test_a_gauss_call_with_an_unreadable_distance_or_decay_is_refused(self):
+        for params in (dict(self.GAUSS_PARAMS, scale="5 parsecs"), dict(self.GAUSS_PARAMS, decay=1.5),
+                       dict(self.GAUSS_PARAMS, origin="not,a point"), {k: v for k, v in self.GAUSS_PARAMS.items() if k != "scale"}):
+            self.assertIsNone(_painless_to_expression(self.GAUSS, params), params)
+
+    def test_dividing_by_the_score_of_match_all_is_dividing_by_one(self):
+        self.assertEqual("$1", _lucene_expression("doc['a'].value / _score")[0])
+        self.assertEqual("$1", _lucene_expression("doc['a'].value * _score")[0])
+
+    def _convert(self, query, name="op"):
+        op = {"name": name, "operation-type": "search", "body": {"query": query}}
+        kept = _convert_operation(op, [], [], "", "")
+        return kept, op
+
+    def test_a_function_score_with_a_painless_script_becomes_a_registered_function(self):
+        kept, op = self._convert({"function_score": {"query": {"match_all": {}}, "functions": [
+            {"script_score": {"script": {"source": self.DYNAMIC, "lang": "painless"}}}]}}, "painless_dynamic")
+        self.assertTrue(kept)
+        self.assertEqual("{!func}custom_func_painless_dynamic(population,location_lon,location_lat)", op["body"]["query"])
+        self.assertEqual(["location"], self.wc._expression_geo_fields)
+
+    def test_a_script_score_query_without_a_lang_is_painless_and_replaces_the_score(self):
+        kept, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {"source": "Math.log10(doc['population'].value * 1.2 + 2)"}}}, "fv")
+        self.assertTrue(kept)
+        self.assertEqual("{!func}custom_func_fv(population)", op["body"]["query"])
+
+    def test_a_script_with_params_is_converted_and_one_it_cannot_carry_is_left_out(self):
+        kept, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {
+            "source": self.GAUSS, "params": self.GAUSS_PARAMS}}}, "gauss")
+        self.assertTrue(kept)
+        self.assertEqual("{!func}custom_func_gauss(location_lat,location_lon)", op["body"]["query"])
+        _, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {"source": "Math.random()"}}}, "random")
+        self.assertNotIn("custom_func", op["body"]["query"])
+

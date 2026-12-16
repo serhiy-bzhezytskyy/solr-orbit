@@ -56,6 +56,7 @@ The table below summarizes which OpenSearch Benchmark constructs are automatical
 | `index-stats` retried until `merges.current` reaches zero | → `wait-for-merges`, with the polling expressed as `retry-wait-period` and `max-wait-seconds` |
 | `cluster-health` | Written as a read of the cluster state (`CLUSTERSTATUS`): a collection whose creation has returned is up, so the step waits for no status |
 | `force-merge` | Written as an `optimize`, which returns when the merge is done and keeps its request timeout; the commit and the wait for merges that follow it upstream are left out |
+| `script_score` queries and `function_score` scripts | A script in the expression language, or the numeric part of Painless (arithmetic, `Math` functions that Lucene expressions also have, `doc` values, `_score`, `decayGeoGauss`), is registered in the config set as a function and called from the operation. A script outside that subset, or one whose integer division, remainder or int cast would compute another number in an expression, is left out of the output and listed in `CONVERTED.md` |
 | Operations written inline in a test procedure that Jinja2 keeps from being parsed as JSON | Converted like the operations of an operations file; a task whose operation is not supported (`put-settings`) is removed |
 | A test procedure that collects a schedule file whose every task was left out (a file of PPL queries) | Removed; when that would leave the workload with no procedure, it stays with the steps that load the corpus and its description says that the tasks of left-out operations were removed |
 
@@ -65,7 +66,6 @@ These constructs are flagged in `CONVERTED.md` but not automatically converted:
 
 | Construct | Reason |
 |-----------|--------|
-| `script_score` queries | No direct Solr equivalent; requires a custom function query |
 | Complex nested aggregations (3+ levels) | Auto-translation may be incomplete; verify output |
 | Custom analyzers in mapping | Configset `schema.xml` must be created manually |
 | `multi_match` queries | Partially converted; review field list for Solr equivalents |
