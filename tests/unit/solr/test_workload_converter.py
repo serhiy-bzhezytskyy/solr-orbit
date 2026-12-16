@@ -2989,6 +2989,197 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertEqual([], issues)
 
 
+    def test_vectorsearch_keeps_the_procedures_whose_parameter_source_and_scheduler_it_carries(self):
+        # corpus-search and the random-vector procedures need parameter sources and shaped-search a scheduler, all registered by the workload of Solr; train-test is not carried
+        root = tempfile.mkdtemp()
+        src, dst = os.path.join(root, "vectorsearch"), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "c"}], "operations": [], "challenges": []}, f)
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write('[{"name": "corpus-search", "schedule": [{"operation": {"name": "q", "operation-type": "vector-search"}}]},\n'
+                    ' {"name": "shaped-search", "schedule": [{"operation": {"name": "s", "operation-type": "vector-search"}, "schedule": "shape"}]},\n'
+                    ' {"name": "random-vector-index-only", "schedule": [{"operation": {"name": "r", "operation-type": "bulk", '
+                    '"param-source": "random-vector-bulk-param-source"}}]},\n'
+                    ' {"name": "random-vector-search-only", "schedule": [{"operation": {"name": "q", "operation-type": "search", '
+                    '"param-source": "random-vector-search-param-source"}}]},\n'
+                    ' {"name": "train-test", "schedule": [{"operation": {"name": "t", "operation-type": "train-knn-model"}}]}]')
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            out = f.read()
+        self.assertIn('"name": "corpus-search"', out)
+        self.assertIn('"name": "shaped-search"', out)
+        self.assertIn('"schedule": "shape"', out)
+        self.assertIn('"name": "random-vector-index-only"', out)
+        self.assertIn('"name": "random-vector-search-only"', out)
+        self.assertNotIn("train-test", out)
+
+
+class TestVectorsearchCollections(unittest.TestCase):
+    """Several collections declared by templates: each keeps its own config set whatever name the conversion is given, the unused
+    ones are cut, and the faiss tasks of the combined-engine procedure go while its lucene tasks stay."""
+
+    INDEX = ('{"settings": {"index": {"knn": true}}, "mappings": {"properties": {"v": {"type": "knn_vector", "dimension": 4, '
+             '"method": {"name": "hnsw", "space_type": "l2", "engine": "lucene"%s}}}}}')
+
+    def _convert(self, params):
+        root = tempfile.mkdtemp()
+        src, dst = os.path.join(root, "vectorsearch"), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "indices"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "indices", "plain.json"), "w") as f:
+            f.write(self.INDEX % "")
+        with open(os.path.join(src, "indices", "quantized.json"), "w") as f:
+            f.write(self.INDEX % ', "parameters": {"encoder": {"name": "sq", "parameters": {"bits": 1}}}')
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write('''{% import "benchmark.helpers" as benchmark with context %}
+{"version": 2, "description": "d",
+  "indices": [
+    {"name": "{{ target_index_name | default('target_index') }}", "body": "{{ target_index_body }}"},
+    {"name": "{{ faiss_fp32_index_name | default('faiss_fp32_index') }}", "body": "indices/plain.json"},
+    {"name": "{{ lucene_sq_index_name | default('lucene_sq_index') }}", "body": "indices/quantized.json"}
+  ],
+  "operations": [],
+  "test_procedures": [{"name": "combined-engine-test", "schedule": [
+    {"operation": {"name": "delete-index-faiss-fp32", "operation-type": "delete-index", "index": "faiss_fp32_index"}},
+    {"operation": {"name": "delete-index-lucene-sq", "operation-type": "delete-index", "index": "lucene_sq_index"}}]}]}''')
+        convert_opensearch_workload(src, dst, params)
+        with open(os.path.join(dst, "workload.json")) as f:
+            workload = f.read()
+        return dst, workload
+
+    def test_each_collection_keeps_its_own_config_set_under_given_names(self):
+        params = {"target_index_name": "mine", "target_index_body": "indices/plain.json", "lucene_sq_index_name": "sq"}
+        dst, workload = self._convert(params)
+        self.assertIn('"configset-path": "configsets/mine"', workload)
+        self.assertIn('"configset-path": "configsets/sq"', workload)
+        self.assertNotIn("faiss_fp32_index", workload)
+        self.assertNotIn('"body"', workload)
+        with open(os.path.join(dst, "configsets", "sq", "schema.xml")) as f:
+            self.assertIn("BinaryQuantizedDenseVectorField", f.read())
+        with open(os.path.join(dst, "configsets", "mine", "schema.xml")) as f:
+            self.assertNotIn("Quantized", f.read())
+
+    def test_the_faiss_tasks_go_and_the_lucene_tasks_stay(self):
+        params = {"target_index_name": "mine", "target_index_body": "indices/plain.json"}
+        _, workload = self._convert(params)
+        self.assertNotIn("delete-index-faiss-fp32", workload)
+        self.assertIn("delete-index-lucene-sq", workload)
+        self.assertIn('"name": "combined-engine-test"', workload)
+
+
+class TestVectorsearchEfSearch(unittest.TestCase):
+    """OpenSearch's ``hnsw_ef_search`` reaches every vector-search operation as ``ef_search``, which a search by parent needs for its breadth."""
+
+    PROCEDURE = """[
+  {"name": "default", "schedule": [
+    {"operation": {"name": "plain", "operation-type": "vector-search", "index": "t", "k": 5}, "clients": 1},
+    {"operation": {"name": "own", "operation-type": "vector-search", "index": "t", "k": 5, "ef_search": 7}, "clients": 1}
+  ]}
+]"""
+
+    def _convert(self, params):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(self.PROCEDURE)
+            convert_opensearch_workload(src, dst, params)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_a_vector_search_takes_hnsw_ef_search_when_it_is_given(self):
+        text = self._convert({"hnsw_ef_search": 100})
+        self.assertEqual(text.count("{% if hnsw_ef_search is defined %}"), 1)
+        self.assertIn('{% if hnsw_ef_search is defined %}"ef_search": {{ hnsw_ef_search }}, {% endif %}', text)
+
+    def test_an_operation_that_names_ef_search_is_left_as_it_is(self):
+        text = self._convert({"hnsw_ef_search": 100})
+        self.assertIn('"ef_search": 7', text)
+        self.assertEqual(text.count('"ef_search"'), 2)
+
+
+class TestVectorsearchRandomSearchBody(unittest.TestCase):
+    """A random-vector-search whose request body only names the fields a hit returns keeps its search, since the {!knn} query returns its own."""
+
+    def _convert(self, body, source="random-vector-search-param-source"):
+        procedure = json.dumps([{"name": "default", "schedule": [
+            {"operation": {"name": "random-vector-search", "operation-type": "search", "param-source": source,
+                           "k": 5, "body": body, "index_name": "t"}, "clients": 1}]}])
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(procedure)
+            convert_opensearch_workload(src, dst, {})
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                return f.read()
+
+    def test_field_selectors_do_not_remove_the_search(self):
+        text = self._convert({"docvalue_fields": ["_id"], "stored_fields": "_none_", "_source": False})
+        self.assertIn("random-vector-search", text)
+        self.assertNotIn("docvalue_fields", text)
+
+    def test_a_body_with_another_key_still_removes_the_search(self):
+        text = self._convert({"docvalue_fields": ["_id"], "post_filter": {"term": {"a": 1}}})
+        self.assertNotIn("random-vector-search", text)
+
+    def test_another_param_source_keeps_the_rule_that_an_untranslated_key_removes_the_operation(self):
+        text = self._convert({"docvalue_fields": ["_id"], "stored_fields": "_none_"}, source="some-other-source")
+        self.assertNotIn("some-other-source", text)
+
+
+class TestVectorsearchBackup(unittest.TestCase):
+    """vectorsearch backs a collection up and restores it by the Collections API; the register and wait steps go, and another workload still leaves snapshots out."""
+
+    PROCEDURES = """[
+  {"name": "snapshot-create", "default": false, "schedule": [
+    {"operation": {"name": "register-snapshot-repository", "operation-type": "create-snapshot-repository", "repository": "r",
+                   "body": {"type": "s3", "settings": {{ snapshot_repository_settings | default({}) | tojson }}}}},
+    {"operation": {"name": "create-snapshot", "operation-type": "create-snapshot", "repository": "r", "snapshot": "{{ snapshot_name }}",
+                   "wait-for-completion": false, "body": {"indices": "{{ target_index_name | default('t') }}", "include_global_state": false}}},
+    {"operation": {"name": "wait-for-snapshot", "operation-type": "wait-for-snapshot-create", "repository": "r", "snapshot": "{{ snapshot_name }}"}}]},
+  {"name": "snapshot-restore", "default": true, "schedule": [
+    {"operation": {"name": "restore-snapshot", "operation-type": "restore-snapshot", "repository": "r", "snapshot": "{{ snapshot_name }}",
+                   "body": {"indices": "{{ target_index_name | default('t') }}"}}},
+    {"operation": {"name": "wait-for-restore-recovery", "operation-type": "wait-for-recovery", "index": "{{ target_index_name | default('t') }}"}}]}
+]"""
+
+    def _convert(self, folder):
+        root = tempfile.mkdtemp()
+        src, dst = os.path.join(root, folder), tempfile.mkdtemp()
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [], "challenges": []}, f)
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write(self.PROCEDURES)
+        convert_opensearch_workload(src, dst, {"snapshot_name": "s"})
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            return f.read()
+
+    def test_the_backup_and_the_restore_are_kept_and_the_register_and_wait_steps_go(self):
+        text = self._convert("vectorsearch")
+        self.assertIn('"operation-type": "backup-collection"', text)
+        self.assertIn('"operation-type": "restore-collection"', text)
+        self.assertIn('"backup-name": "{{ snapshot_name }}"', text)
+        # a workload run without the parameter must still load: Jinja2 raises on an attribute of an undefined name
+        self.assertIn('"location": "{{ (snapshot_repository_settings | default({})).location }}"', text)
+        import jinja2
+        rendered = jinja2.Environment().from_string(text).render()
+        self.assertIn('"location": ""', rendered)
+        for gone in ("create-snapshot-repository", "wait-for-snapshot-create", "wait-for-recovery", "register-snapshot-repository"):
+            self.assertNotIn(gone, text)
+
+    def test_another_workload_still_leaves_snapshots_out(self):
+        text = self._convert("geonames")
+        self.assertNotIn("backup-collection", text)
+        self.assertNotIn("restore-collection", text)
+
+
 class TestMetricsOperationNames(unittest.TestCase):
     """index-stats and node-stats become collection-metrics and node-metrics, with their parameters, wherever they are named."""
 
@@ -3508,6 +3699,24 @@ class TestEmptySchedules(unittest.TestCase):
             self.assertEqual(["deploy-ml-model"], skipped)
             self.assertTrue(any("deploy-ml-model" in i for i in issues), issues)
 
+    def test_a_left_out_operation_written_inside_its_task_takes_the_task_with_it(self):
+        # Jinja2 control tags inside the definition keep the fragment from being parsed, so it is cut as text
+        fragment = (
+            '{\n  "operation": {\n    "name": "gone",\n    "operation-type": "search"\n    {% if x is defined %}\n    ,"y": 1\n'
+            '    {% endif %}\n  },\n  "clients": 1\n},\n{\n  "operation": "kept",\n  "clients": 1\n}')
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "f.json")
+            with open(path, "w") as f:
+                f.write(fragment)
+            _excluded_operations.clear()
+            _excluded_operations["gone"] = "no Solr translation"
+            _remove_excluded_tasks(out, "w", [])
+            with open(path) as f:
+                left = f.read()
+        self.assertNotIn('"gone"', left)
+        self.assertEqual([{"operation": "kept", "clients": 1}], json.loads("[" + left.strip().strip(",") + "]"))
+
     def test_a_task_named_like_a_supported_type_is_kept(self):
         with tempfile.TemporaryDirectory() as out:
             os.makedirs(os.path.join(out, "test_procedures"))
@@ -3518,6 +3727,81 @@ class TestEmptySchedules(unittest.TestCase):
             _remove_excluded_tasks(out, "w", [], [])
             with open(path) as f:
                 self.assertEqual(2, len(json.load(f)[0]["schedule"]))
+
+
+class TestVectorWorkloadWithSchedulesInFragments(unittest.TestCase):
+    """A workload whose collections are named by templates and whose steps sit in fragments of test_procedures/common."""
+
+    WORKLOAD = (
+        '{% import "benchmark.helpers" as benchmark with context %}\n'
+        '{"version": 2, "description": "d",\n'
+        ' "indices": [{"name": "{{ target_index_name | default(\'target_index\') }}", "body": "{{ target_index_body }}"},\n'
+        '             {"name": "{{ other_index_name | default(\'other_index\') }}", "body": "{{ other_index_body }}"}],\n'
+        ' "operations": [{{ benchmark.collect(parts="operations/*.json") }}],\n'
+        ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}\n')
+    OPERATIONS = ('{"name": "force-merge", "operation-type": "force-merge", "mode": "polling", '
+                  '"index": "{{ target_index_name | default(\'target_index\') }}", "max-num-segments": 1}')
+    PROCEDURES = ('{"name": "load", "default": true, "schedule": [{{ benchmark.collect(parts="common/load.json") }}]},\n'
+                  '{"name": "other", "default": false, "schedule": [{{ benchmark.collect(parts="common/other.json") }}]}')
+    LOAD = ('{"operation": {"name": "drop", "operation-type": "delete-index", "only-if-exists": true, '
+            '"index": "{{ target_index_name | default(\'target_index\') }}"}},\n'
+            '{"operation": {"name": "make", "operation-type": "create-index", '
+            '"index": "{{ target_index_name | default(\'target_index\') }}"}},\n'
+            '{"name": "merge", "operation": "force-merge"}')
+    OTHER = '{"name": "train", "operation": "train-knn-model"}'
+    INDEX = ('{"mappings": {"properties": {"v": {"type": "knn_vector", "dimension": 4, '
+             '"method": {"name": "hnsw", "space_type": "innerproduct", "engine": "lucene"}}}}}')
+
+    def _convert(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        for name, text in (("workload.json", self.WORKLOAD), ("operations/default.json", self.OPERATIONS),
+                           ("test_procedures/default.json", self.PROCEDURES), ("test_procedures/common/load.json", self.LOAD),
+                           ("test_procedures/common/other.json", self.OTHER), ("indices/a.json", self.INDEX)):
+            os.makedirs(os.path.dirname(os.path.join(src, name)), exist_ok=True)
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst, {"target_index_body": "indices/a.json"})
+        return dst
+
+    def _text(self, dst, name):
+        with open(os.path.join(dst, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_collection_named_by_a_template_gets_its_config_set(self):
+        workload = self._text(self._convert(), "workload.json")
+        self.assertIn('"configset-path": "configsets/target_index"', workload)
+        self.assertNotIn("target_index_body", workload)
+
+    def test_the_setup_steps_of_a_fragment_become_collection_steps_of_the_templated_collection(self):
+        load = self._text(self._convert(), "test_procedures/common/load.json")
+        self.assertIn('"operation-type": "delete-collection"', load)
+        self.assertIn('"operation-type": "create-collection"', load)
+        self.assertEqual(2, load.count("\"collection\": \"{{ target_index_name | default('target_index') }}\""))
+        self.assertIn('"configset-path": "configsets/target_index"', load)
+        self.assertNotIn("delete-index", load)
+
+    def test_a_task_that_names_a_defined_operation_keeps_the_name(self):
+        load = self._text(self._convert(), "test_procedures/common/load.json")
+        self.assertIn('"operation": "force-merge"', load)
+        self.assertNotIn('"operation": "optimize"', load)
+
+    def test_a_fragment_only_a_dropped_procedure_collected_goes_though_a_glob_names_the_folder_above(self):
+        from solrorbit.conversion.workload_converter import _remove_orphaned_fragments
+        with tempfile.TemporaryDirectory() as out:
+            procedures = os.path.join(out, "test_procedures")
+            os.makedirs(os.path.join(procedures, "common"))
+            for name, text in (("workload.json", '{{ benchmark.collect(parts="test_procedures/*.json") }}'),
+                               ("test_procedures/default.json", "[]"), ("test_procedures/common/gone.json", "[]")):
+                with open(os.path.join(out, name), "w") as f:
+                    f.write(text)
+            _remove_orphaned_fragments(out, [(procedures, "common/gone.json")], [])
+            self.assertFalse(os.path.exists(os.path.join(procedures, "common", "gone.json")))
+            self.assertTrue(os.path.exists(os.path.join(procedures, "default.json")))
+
+    def test_a_fragment_is_not_kept_by_a_glob_that_names_only_the_folder_above(self):
+        from solrorbit.conversion.workload_converter import _same_path_by_glob
+        self.assertFalse(_same_path_by_glob("/o/test_procedures/common/x.json", "/o/test_procedures/*.json"))
+        self.assertTrue(_same_path_by_glob("/o/test_procedures/x.json", "/o/test_procedures/*.json"))
 
 
 class TestFieldTypes(unittest.TestCase):
@@ -5506,3 +5790,114 @@ class TestHybridQuery(unittest.TestCase):
             self.assertIn('"default": true', f.read())
         with open(os.path.join(dst, "test_procedures", "a_hybrid.json"), encoding="utf-8") as f:
             self.assertIn('"default": false', f.read())
+
+
+class TestVectorsearchIndexSettings(unittest.TestCase):
+    """The index-settings procedure puts Solr's own keys to the Config API of the collection, as a set-property command."""
+
+    def test_the_put_to_settings_becomes_a_config_api_set_property(self):
+        task = {"operation": {"name": "put-index-settings", "operation-type": "raw-request", "method": "PUT",
+                              "path": "/{{ target_index_name | default('target_index') }}/_settings",
+                              "body": "BODY"}}
+        procedure = json.dumps([{"name": "index-settings", "default": False, "schedule": [task]}]).replace(
+            '"BODY"', "{{ index_settings | default({}) | tojson }}")
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "vectorsearch")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(procedure)
+            convert_opensearch_workload(src, dst, {})
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                text = f.read()
+        self.assertIn('"method": "POST"', text)
+        self.assertIn("/solr/{{ target_index_name | default('target_index') }}/config", text)
+        self.assertIn('"set-property": {{ index_settings | default({}) | tojson }}', text)
+        self.assertNotIn("_settings\"", text)
+        self.assertNotIn("PUT index_settings", text)
+
+
+class TestVectorsearchFilterPercentageLoop(unittest.TestCase):
+    """A loop over a parameter of the run stays a loop in the fragment, and the comma that joined it to a left-out task goes."""
+
+    FRAGMENT = (
+        '{"name": "warmup-indices", "operation": "warmup-indices", "index": "t"}\n'
+        '{%- for pct in filter_percentages | default([]) %},\n'
+        '{"operation": {"name": "prod-queries-{{ pct }}", "operation-type": "vector-search", "index": "t", "k": 5, '
+        '"filter_body": {"term": {"filter{{ pct }}": "true"}}, "filter_percentage": "{{ pct }}"}, "clients": 1}\n'
+        '{%- endfor %}\n')
+
+    def _convert(self, params):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            src = os.path.join(tmpdir, "vectorsearch")
+            os.makedirs(os.path.join(src, "test_procedures", "common"))
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [], "operations": [{"name": "warmup-indices", "operation-type": "warmup-indices"}], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "common", "sweep.json"), "w") as f:
+                f.write(self.FRAGMENT)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write(json.dumps([{"name": "sweep", "default": False, "schedule": ["BENCH"]}]).replace(
+                    '"BENCH"', '{{ benchmark.collect(parts="common/sweep.json") }}'))
+            convert_opensearch_workload(src, dst, params)
+            with open(os.path.join(dst, "test_procedures", "common", "sweep.json")) as f:
+                return f.read()
+
+    def test_the_loop_is_kept_for_the_run(self):
+        text = self._convert({"filter_percentages": ["1pct", "10pct"], "k": 5})
+        self.assertIn("for pct in filter_percentages", text)
+        self.assertEqual(text.count("prod-queries-"), 1)
+        self.assertNotIn("raw", text)
+
+    def test_the_comma_before_the_loop_goes_with_the_task_that_was_left_out(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures", "common"))
+            path = os.path.join(out, "test_procedures", "common", "sweep.json")
+            with open(path, "w") as f:
+                f.write("\n{%- for pct in filter_percentages | default([]) %},\n{\"operation\": {}}\n{%- endfor %}\n")
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                text = f.read()
+        self.assertEqual(text.split("%}")[0] + "%}", "\n{%- for pct in filter_percentages | default([]) %}")
+        self.assertTrue(text.split("\n", 1)[1].startswith("{%- for pct in filter_percentages | default([]) %}{% if not loop.first %},{% endif %}"))
+        # a loop that follows a task in the same fragment keeps its comma
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures"))
+            path = os.path.join(out, "test_procedures", "p.json")
+            keep = '{"a": 1}\n{%- for pct in x %},\n{"b": 2}\n{%- endfor %}\n'
+            with open(path, "w") as f:
+                f.write(keep)
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                self.assertEqual(f.read(), keep)
+
+    def test_a_procedure_collects_the_loop_only_when_there_is_a_list(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures", "common"))
+            with open(os.path.join(out, "test_procedures", "common", "sweep.json"), "w") as f:
+                f.write("\n{%- for pct in filter_percentages | default([]) %},\n{\"operation\": {}}\n{%- endfor %}\n")
+            path = os.path.join(out, "test_procedures", "default.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "a", "schedule": [{{ benchmark.collect(parts="common/other.json") }},\n'
+                        '  {{ benchmark.collect(parts="common/sweep.json") }}]},\n'
+                        ' {"name": "b", "schedule": [{{ benchmark.collect(parts="common/sweep.json") }}]}]')
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                text = f.read()
+        self.assertIn('{% if filter_percentages %},\n  {{ benchmark.collect(parts="common/sweep.json") }}{% endif %}]', text)
+        self.assertIn('"schedule": [{% if filter_percentages %}{{ benchmark.collect(parts="common/sweep.json") }}{% endif %}]', text)
+        self.assertIn('{{ benchmark.collect(parts="common/other.json") }}', text)
+
+    def test_a_procedure_with_nothing_but_the_loop_is_dropped_with_no_list(self):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "test_procedures", "common"))
+            with open(os.path.join(out, "test_procedures", "common", "sweep.json"), "w") as f:
+                f.write("\n{%- for pct in filter_percentages | default([]) %},\n{\"operation\": {}}\n{%- endfor %}\n")
+            path = os.path.join(out, "test_procedures", "default.json")
+            with open(path, "w") as f:
+                f.write('[{"name": "only", "schedule": [\n  {{ benchmark.collect(parts="common/sweep.json") }}\n  ]},\n {"name": "next", "schedule": [{"operation": "x"}]}]')
+            convert_module._open_loop_comma(out)
+            with open(path) as f:
+                text = f.read()
+        self.assertTrue(text.startswith('[{% if filter_percentages %}{"name": "only"'), text)
+        self.assertIn('{% endif %}\n {"name": "next"', text)
