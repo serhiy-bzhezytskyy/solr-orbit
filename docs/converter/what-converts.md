@@ -70,6 +70,7 @@ These constructs are flagged in `CONVERTED.md` but not automatically converted:
 | Custom analyzers in mapping | Configset `schema.xml` must be created manually |
 | `multi_match` queries | Partially converted; review field list for Solr equivalents |
 | `date_histogram` without a date range on its field in the query | `start` and `end` are the workload parameters `date_range_start` and `date_range_end`; set them to the data's range, or the request carries the visible placeholders `REPLACE_WITH_START` and `REPLACE_WITH_END` and fails |
+| A task that repeats `GET /_stats` or `POST /<index>/_refresh` on a schedule | Written as `CLUSTERSTATUS` of the collection (one client, every 10 s) and a commit (every 30 s). This is lighter or different work than the original: the state has no index statistics, and a commit flushes to disk where a refresh only reopens the reader. `CONVERTED.md` says so for each task |
 
 ## Skipped (with TODO comment)
 
