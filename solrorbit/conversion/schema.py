@@ -60,7 +60,7 @@ import os
 import tempfile
 import shutil
 from typing import Dict, Any, Optional
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,16 @@ def set_shape_field_type(name: str) -> None:
     if name not in SHAPE_FIELD_TYPES:
         raise ValueError(f"shape field type must be one of {sorted(SHAPE_FIELD_TYPES)}, not {name!r}")
     _shape_field_type = SHAPE_FIELD_TYPES[name]
+
+
+def _xml_attr(value) -> str:
+    """``value`` as the inside of a double-quoted XML attribute: a name with ``&``, ``<`` or ``"`` must not end the attribute or the file."""
+    return escape(str(value), {'"': "&quot;"})
+
+
+def _xml_text(value) -> str:
+    """``value`` as XML character data."""
+    return escape(str(value))
 
 
 # The field Solr fills with the path of a child document (`/answers#0`), and the type that does it.
@@ -400,7 +410,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
 
     # Add required fields for SolrCloud
     fields_xml.append('  <!-- Required fields for SolrCloud -->')
-    fields_xml.append(f'  <field name="{unique_key}" type="string" indexed="true" stored="true" required="true" />')
+    fields_xml.append(f'  <field name="{_xml_attr(unique_key)}" type="string" indexed="true" stored="true" required="true" />')
     fields_xml.append('  <field name="_version_" type="plong" indexed="true" stored="false" docValues="true" />')
     fields_xml.append('  <field name="_root_" type="string" indexed="true" stored="false" docValues="false" />')
     fields_xml.append('  <field name="_text_" type="text_general" indexed="true" stored="false" multiValued="true" />')
@@ -418,8 +428,8 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         if type_name in emitted:
             continue
         emitted.add(type_name)
-        attrs = " ".join(f'{key}="{value}"' for key, value in definition.items())
-        vector_types_xml.append(f'  <fieldType name="{type_name}" {attrs} />')
+        attrs = " ".join(f'{_xml_attr(key)}="{_xml_attr(value)}"' for key, value in definition.items())
+        vector_types_xml.append(f'  <fieldType name="{_xml_attr(type_name)}" {attrs} />')
 
     # Add workload fields
     for field_name, field_config in field_defs.items():
@@ -433,8 +443,8 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         doc_values = field_config.get("docValues")
 
         attrs = [
-            f'name="{field_name}"',
-            f'type="{field_type}"',
+            f'name="{_xml_attr(field_name)}"',
+            f'type="{_xml_attr(field_type)}"',
             f'indexed="{indexed}"',
             f'stored="{stored}"',
         ]
@@ -454,7 +464,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
         copy_fields_xml.append('')
         copy_fields_xml.append('  <!-- Multi-field copyField directives (OpenSearch → Solr translation) -->')
         for source, dest in copy_fields:
-            copy_fields_xml.append(f'  <copyField source="{source}" dest="{dest}" />')
+            copy_fields_xml.append(f'  <copyField source="{_xml_attr(source)}" dest="{_xml_attr(dest)}" />')
 
     # The type of the field Solr writes a child document's path into, only when a mapping has a nested field
     nest_path_type_xml = ""
@@ -529,7 +539,7 @@ def generate_schema_xml(field_defs: Dict[str, Dict[str, Any]],
 {chr(10).join(fields_xml)}
 
   <!-- Unique Key -->
-  <uniqueKey>{unique_key}</uniqueKey>
+  <uniqueKey>{_xml_text(unique_key)}</uniqueKey>
 
   <!-- Copy Fields for Multi-Field Support -->
 {chr(10).join(copy_fields_xml)}

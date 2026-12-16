@@ -156,6 +156,15 @@ class TestTranslateOpenSearchMapping(unittest.TestCase):
         self.assertIn('<field name="a" type="knn_vector_8_euclidean"', schema_xml)
         self.assertIn('<field name="b" type="knn_vector_8_euclidean"', schema_xml)
 
+    def test_names_with_xml_markup_leave_the_schema_well_formed(self):
+        from xml.etree import ElementTree
+        field_defs = {'a&b': {"type": "string"}, 'c"d': {"type": "string"}, "e<f": {"type": "string"}}
+        schema_xml = generate_schema_xml(field_defs, copy_fields=[('a&b', 'c"d')], unique_key="i<d")
+        root = ElementTree.fromstring(schema_xml)
+        self.assertEqual({'a&b', 'c"d', "e<f", "i<d"}, {f.get("name") for f in root.iter("field")} - {"_version_", "_root_", "_text_"})
+        self.assertEqual([('a&b', 'c"d')], [(c.get("source"), c.get("dest")) for c in root.iter("copyField") if c.get("source") != "*"])
+        self.assertEqual("i<d", root.find("uniqueKey").text)
+
     def test_keyword_field_has_docvalues(self):
         """Test that keyword fields get docValues=True."""
         properties = {
