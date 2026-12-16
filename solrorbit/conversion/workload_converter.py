@@ -47,7 +47,7 @@ from xml.sax.saxutils import escape
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from .query import (_CARRIED_BODY_KEYS, GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
+from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
@@ -2378,113 +2378,6 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
                                           "procedure's index settings is carried over, and every procedure here runs on an unsorted collection")
 
 
-# The two shared parts of a converted workload in Solr's terms: the cluster state read for a health check, and an optimize alone
-_CHECK_CLUSTER_HEALTH_PART = """{
-  "name": "check-cluster-health",
-  "operation": {
-    "operation-type": "raw-request",
-    "method": "GET",
-    "path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"
-  }
-}
-"""
-_OPTIMIZE_PART = """{
-  "operation": {
-    "operation-type": "optimize"{% if max_segments is defined %},
-    "max-segments": {{ max_segments }}{% endif %}
-  }
-}
-"""
-
-
-def _write_workloads_parts(output_dir: str, issues: list):
-    """
-    Write the cluster-health and force-merge parts of a converted workload for Solr.
-
-    Upstream waits for the cluster to be green, which a Solr collection creation already is when it returns, and after a
-    force-merge refreshes and waits for merges, which Solr's synchronous optimize has finished. A part that is not the
-    converted upstream one is left as it is.
-    """
-    parts = os.path.join(output_dir, "common_operations")
-    for filename, marker, text, said in (
-        ("check_cluster_health.json", '"operation-type": "cluster-health"', _CHECK_CLUSTER_HEALTH_PART,
-         "check-cluster-health reads the cluster state and does not wait for a status: a Solr collection creation has returned when it is read"),
-        ("force_merge.json", '"operation-type": "wait-for-merges"', _OPTIMIZE_PART,
-         "the force-merge part is an optimize alone: Solr's optimize returns when the merge is done, "
-         "so the refresh and the wait for merges that follow it upstream are left out"),
-    ):
-        path = os.path.join(parts, filename)
-        if os.path.isfile(path):
-            with open(path, encoding="utf-8") as f:
-                if marker not in f.read():
-                    continue
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text)
-            issues.append(f"{filename}: {said}")
-
-
-_CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
-                              '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
-_OPTIMIZE_OPERATION = '{"operation-type": "optimize"{% if max_segments is defined %}, "max-segments": {{ max_segments }}{% endif %}}'
-# the task after a force merge is named after a commit by the time this runs: the rename of refresh-after-* comes first
-_AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
-
-
-def _write_workloads_tasks(output_dir: str, issues: list):
-    """
-    The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
-
-    The cluster-health task, the force-merge operation (upstream gives it a request timeout and a parameter of its own) and
-    the refresh and the wait for merges after it. Textual, like the exclusions, because Jinja2 keeps the file from being parsed.
-    """
-    folder = os.path.join(output_dir, "test_procedures")
-    if not os.path.isdir(folder):
-        return
-    # a part can sit in a folder of its own (test_procedures/common/schedule.json), like the fragments the conversion reads
-    for entry in sorted(os.path.relpath(os.path.join(root, name), folder) for root, _dirs, names in os.walk(folder) for name in names):
-        if not entry.endswith(".json"):
-            continue
-        path = os.path.join(folder, entry)
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-        spans = _object_spans(text)
-        edits = []   # (start, end, replacement or None to remove the task)
-        for start, end in spans.items():
-            body = text[start:end]
-            head = body[:body.find("{", 1)] if "{" in body[1:] else body
-            name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
-            inner = any(start < s2 and e2 <= end for s2, e2 in spans.items())
-            if name and (name.group(1) == "check-cluster-health" or name.group(1).startswith("check-cluster-health-")) \
-                    and '"operation-type": "cluster-health"' in body:
-                # a task named after the step it precedes (check-cluster-health-before-index-creation) keeps its name
-                edits.append((start, end, _CHECK_CLUSTER_HEALTH_TASK.replace('"check-cluster-health"', '"%s"' % name.group(1), 1),
-                              "the %s task" % name.group(1)))
-            elif name and name.group(1) in _AFTER_FORCE_MERGE_TASKS and ('"operation-type": "wait-for-merges"' in body
-                                                                         or '"operation-type": "commit"' in body):
-                edits.append((start, end, None, f"the {name.group(1)} task"))
-            elif re.match(r'\{\s*"operation-type"\s*:\s*"optimize"', body) and not inner and "request-timeout" in body:
-                collection = re.search(r'"collection"\s*:\s*("(?:[^"\\]|\\.)*")', body)
-                replacement = _OPTIMIZE_OPERATION if not collection else _OPTIMIZE_OPERATION.replace(
-                    '"optimize"', '"optimize", "collection": ' + collection.group(1), 1)
-                edits.append((start, end, replacement, "the optimize operation"))
-        if not edits:
-            continue
-        for start, end, new, _what in sorted(edits, reverse=True):
-            if new is None:
-                after = re.match(r"\s*,", text[end:])
-                if after:
-                    end += after.end()
-                else:
-                    before = re.search(r",\s*$", text[:start])
-                    start = before.start() if before else start
-                text = text[:start] + text[end:]
-            else:
-                text = text[:start] + new + text[end:]
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-        issues.extend(f"{entry}: {what} written as in the shared parts" for *_rest, what in sorted(edits))
-
-
 _CORPUS_TARGET_KEY = re.compile(r'"target-index"(\s*:)')
 
 
@@ -2566,6 +2459,27 @@ def _optimize_operation(collection, timeout):
 _AFTER_FORCE_MERGE_TASKS = ("commit-after-force-merge", "refresh-after-force-merge", "wait-until-merges-finish")
 
 
+def _defined_operation_names(output_dir: str) -> set:
+    """The names of the operations the converted workload defines (its operations files and workload.json), as opposed to a task named alike."""
+    names = set()
+    paths = [os.path.join(output_dir, "workload.json")]
+    folder = os.path.join(output_dir, "operations")
+    if os.path.isdir(folder):
+        paths += [os.path.join(root, name) for root, _dirs, files in os.walk(folder) for name in files if name.endswith(".json")]
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for start, end in _object_spans(text).items():
+            head = text[start:end]
+            head = head[:head.find("{", 1)] if "{" in head[1:] else head
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+            if name and '"operation-type"' in head:
+                names.add(name.group(1))
+    return names
+
+
 def _write_workloads_tasks(output_dir: str, issues: list):
     """
     The same forms as ``_write_workloads_parts`` for the tasks a test procedure writes inline.
@@ -2576,6 +2490,7 @@ def _write_workloads_tasks(output_dir: str, issues: list):
     folder = os.path.join(output_dir, "test_procedures")
     if not os.path.isdir(folder):
         return
+    defined = _defined_operation_names(output_dir)
     # a part can sit in a folder of its own (test_procedures/common/schedule.json), like the fragments the conversion reads
     for entry in sorted(os.path.relpath(os.path.join(root, name), folder) for root, _dirs, names in os.walk(folder) for name in names):
         if not entry.endswith(".json"):
@@ -2603,7 +2518,7 @@ def _write_workloads_tasks(output_dir: str, issues: list):
                 timeout = re.search(r'"request-timeout"\s*:\s*(\d+|\{\{.*?\}\})', body)
                 edits.append((start, end, _optimize_operation(collection and collection.group(1), timeout and timeout.group(1)),
                               "the optimize operation"))
-            elif not inner and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
+            elif not inner and "force-merge" not in defined and (bare := re.match(r'\{[^{}]*?("operation"\s*:\s*)"force-merge"', body)):
                 # a task that names the operation by its type, which no workload defines: it has no request timeout of its own
                 end_of_name = bare.end()
                 edits.append((start + bare.start(1), start + end_of_name,
@@ -3019,6 +2934,10 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
     return _without_trailing_commas(text) if cut_any else text
 
 
+# The keys of a body that a sampled search carries: the query that picks the sample, the size of the page, the aggregations over it
+_SAMPLED_BODY_KEYS = {"query", "size", "aggs", "aggregations", "track_total_hits"}
+
+
 def _sampled_search(body):
     """(sample, facet body) for a search whose only aggregation is a ``sampler`` around other aggregations, or None."""
     aggs = body.get("aggs") or body.get("aggregations")
@@ -3030,9 +2949,10 @@ def _sampled_search(body):
     if not isinstance(inner, dict) or not isinstance(sampler, dict) or set(sampler) - {"shard_size"} or \
             set(agg) - {"sampler", "aggs", "aggregations"}:
         return None
-    if set(body) - _CARRIED_BODY_KEYS:
-        # the sample is built from the query alone, so a key that narrows the hits (post_filter, min_score) would be lost
-        raise ValueError("the request body key(s) %s are not translated" % sorted(set(body) - _CARRIED_BODY_KEYS))
+    lost = set(body) - _SAMPLED_BODY_KEYS
+    if lost:
+        # the sample is built from the query and the size alone, so every other key (post_filter, min_score, collapse, sort, from) would be lost
+        raise ValueError("the request body key(s) %s are not translated" % sorted(lost))
     pick = translate_to_solr_json_dsl({"query": body["query"]} if "query" in body else {}, strict=True)
     sample = {"query": pick["query"], "size": sampler.get("shard_size", 100)}  # the sampler's default shard_size is 100
     if pick.get("filter"):
