@@ -34,6 +34,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
+from solrorbit.utils.terms import terms_filter
+
 from .field import normalize_field_name
 
 logger = logging.getLogger(__name__)
@@ -431,9 +433,7 @@ def _translate_node_for_fq(node: dict) -> str:
             field = normalize_field_name(field)
             if not values:
                 return None
-            # Join values as comma-separated (Solr {!terms} syntax)
-            joined = ",".join(str(v) for v in values)
-            return f"{{!terms f={field}}}{joined}"
+            return terms_filter(field, values)
 
     # range, term, exists, match etc. — translate normally
     return _translate_query_node(node, fq_list=None)
