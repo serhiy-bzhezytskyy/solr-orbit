@@ -68,7 +68,7 @@ These constructs are flagged in `CONVERTED.md` but not automatically converted:
 |-----------|--------|
 | Complex nested aggregations (3+ levels) | Auto-translation may be incomplete; verify output |
 | Custom analyzers in mapping | Configset `schema.xml` must be created manually |
-| `multi_match` queries | Partially converted; review field list for Solr equivalents |
+| `multi_match` queries | Not translated: an operation with one is left out of the workload and listed in `CONVERTED.md` |
 | `date_histogram` without a date range on its field in the query | `start` and `end` are the workload parameters `date_range_start` and `date_range_end`; set them to the data's range, or the request carries the visible placeholders `REPLACE_WITH_START` and `REPLACE_WITH_END` and fails |
 | A task that repeats `GET /_stats` or `POST /<index>/_refresh` on a schedule | Written as `CLUSTERSTATUS` of the collection (one client, every 10 s) and a commit (every 30 s). This is lighter or different work than the original: the state has no index statistics, and a commit flushes to disk where a refresh only reopens the reader. `CONVERTED.md` says so for each task |
 
@@ -80,7 +80,7 @@ These operations are not meaningful in Apache Solr and are replaced with a `// T
 |-----------|--------|
 | OpenSearch ML Commons operations | Not applicable to Solr |
 | `close-index` / `open-index` | Not applicable to Solr |
-| Vector search operations (`knn`, `approximate_knn`) | Solr uses different vector search syntax; manual conversion required |
+| `knn` queries that carry a vector in the body | Not translated: an operation with one is left out and listed in `CONVERTED.md`. A `neural` query, which carries text, is translated to Solr's `knn_text_to_vector` parser |
 
 ## Left out, with the reason in CONVERTED.md
 
@@ -90,7 +90,8 @@ A search body with a query type or an aggregation that has no Solr translation i
 |-----------|--------------------|
 | Snapshot operations (`create-snapshot`, `restore-snapshot`, `delete-snapshot` and the repository operations) and the `searchable-snapshot` procedure | Solr backs a collection up to a repository that the node's own configuration declares, which a benchmark cannot set up; searchable snapshots have no Solr counterpart |
 | `put-settings` | It sets a cluster-wide default search timeout; Solr has a `timeAllowed` default per collection, set through the request handler's defaults once the collection exists |
-| PPL searches (`raw-request` to `/_plugins/_ppl`) | A search in the piped query language of OpenSearch's SQL plugin, which Solr does not have. The nearest Solr form is its SQL handler (`/sql`, a module to enable): another language that says simple selections and groupings but not a bucket by date or by a `CASE` expression, so each query needs its own translation |\n| gRPC operations (`proto-bulk`, `proto-search`) | They use OpenSearch's gRPC transport; Solr has no gRPC front end for requests and solr-orbit has no runner for these operation types |
+| PPL searches (`raw-request` to `/_plugins/_ppl`) | A search in the piped query language of OpenSearch's SQL plugin, which Solr does not have. The nearest Solr form is its SQL handler (`/sql`, a module to enable): another language that says simple selections and groupings but not a bucket by date or by a `CASE` expression, so each query needs its own translation |
+| gRPC operations (`proto-bulk`, `proto-search`) | They use OpenSearch's gRPC transport; Solr has no gRPC front end for requests and solr-orbit has no runner for these operation types |
 | `auto_date_histogram` | The interval comes from the matched data while the aggregation runs; a range facet is given the interval in the request |
 | The `polling-ingest-index-only` procedure of geonames | It measures OpenSearch pulling documents from a Kafka topic into an index; Solr has no such ingestion, its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests |
 | The `append-fast-with-conflicts` procedure of geonames | Its settings are OpenSearch index settings that Solr does not read, and upstream's setup it runs appends only, so it would measure what `append-no-conflicts-index-only` measures under a name that promises more |
