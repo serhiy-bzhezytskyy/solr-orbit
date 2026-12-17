@@ -2517,7 +2517,7 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
             start, end = "REPLACE_WITH_START", "REPLACE_WITH_END"
             if "%s_histogram_start" % field in _bound_defaults and "%s_histogram_end" % field in _bound_defaults:
                 start, end = _bound_param("%s_histogram_start" % field, start), _bound_param("%s_histogram_end" % field, end)
-        return {
+        facet_def = {
             "type": "range",
             "field": field,
             "gap": interval,
@@ -2525,6 +2525,12 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
             "start": start,
             "end": end,
         }
+        nested = agg_def.get("aggs") or agg_def.get("aggregations")
+        if nested:
+            sub = _convert_aggregations_to_facets(nested, query)
+            if sub:
+                facet_def["facet"] = sub
+        return facet_def
 
     # --- metric aggregations (function expressions) ---
     for metric_type in ("avg", "sum", "min", "max"):

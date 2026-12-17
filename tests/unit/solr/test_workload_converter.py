@@ -901,6 +901,14 @@ class TestConvertAggregationsToFacets(unittest.TestCase):
         self.assertEqual("range", result["fare_hist"]["type"])
         self.assertEqual(5, result["fare_hist"]["gap"])
 
+    def test_a_histogram_keeps_its_sub_aggregations(self):
+        aggs = {"distance_histo": {"histogram": {"field": "trip_distance", "interval": 1},
+                                   "aggs": {"total_amount_stats": {"stats": {"field": "total_amount"}}}}}
+        facet = _convert_aggregations_to_facets(aggs)["distance_histo"]
+        self.assertEqual({"total_amount_stats_min": "min(total_amount)", "total_amount_stats_max": "max(total_amount)",
+                          "total_amount_stats_sum": "sum(total_amount)", "total_amount_stats_avg": "avg(total_amount)"},
+                         facet["facet"])
+
     def test_unsupported_agg_skipped_with_warning(self):
         aggs = {"my_bounds": {"geo_bounds": {"field": "location"}}}
         with self.assertLogs("solrorbit.conversion.query", level="WARNING") as log:
