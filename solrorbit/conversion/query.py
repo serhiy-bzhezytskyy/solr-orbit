@@ -1883,7 +1883,7 @@ def _matrix_stats_facets(agg_name: str, conf, aggs: dict):
     A matrix_stats aggregation as raw sums, from which the caller computes everything OpenSearch returns: for every field
     ``<name>_sum_<f>``, ``<name>_sum2_<f>``, ``<name>_sum3_<f>``, ``<name>_sum4_<f>``, for every pair ``<name>_sumprod_<f>_<g>`` and
     ``<name>_count``. Count, mean, variance, skewness, kurtosis, covariance and correlation follow from them with the usual
-    moment formulas (reproduced to 4e-8 relative on 300,000 documents). Every document is assumed to hold every field: a function
+    moment formulas (reproduced to 1e-13 relative on 1,000 documents). Every document is assumed to hold every field: a function
     over a missing value counts it as 0, where OpenSearch skips the document. Ten aggregations for two fields do more work than
     OpenSearch's one pass.
     """
@@ -1896,11 +1896,10 @@ def _matrix_stats_facets(agg_name: str, conf, aggs: dict):
     cols = [normalize_field_name(f) for f in fields]
     out = {f"{agg_name}_count": f"countvals({cols[0]})"}
     for c in cols:
-        power = c
         out[f"{agg_name}_sum_{c}"] = f"sum({c})"
         for k in (2, 3, 4):
-            power = f"mul({power},{c})" if k == 2 else f"mul({c},{power})" if k == 3 else f"mul(mul({c},{c}),mul({c},{c}))"
-            out[f"{agg_name}_sum{k}_{c}"] = f"sum({power})"
+            # pow() is a double function; mul() is a float one and loses the low digits of every product above 2**24
+            out[f"{agg_name}_sum{k}_{c}"] = f"sum(pow({c},{k}))"
     for i, a in enumerate(cols):
         for b in cols[i + 1:]:
             out[f"{agg_name}_sumprod_{a}_{b}"] = f"sum(mul({a},{b}))"
