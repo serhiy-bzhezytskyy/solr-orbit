@@ -409,10 +409,6 @@ _EXCLUDED_PROCEDURES = {
     ("geonames", "polling-ingest-index-only"):
         "it measures OpenSearch pulling documents from a Kafka topic into an index (ingestion_source); Solr has no such ingestion, "
         "its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests",
-    ("geonames", "append-fast-with-conflicts"):
-        "its settings are OpenSearch index settings that Solr does not read (six shards, a 30 s refresh interval, a translog size) and "
-        "the setup it runs appends only, since upstream's index-append has no conflict parameters, so it would measure what "
-        "append-no-conflicts-index-only measures under a name that promises more",
     ("neural_search", "sparse-search"): _NEURAL_SP,
     ("neural_search", "sparse-search-create-resources-and-index-document"): _NEURAL_SP,
     ("neural_search", "multimodal-search"): _NEURAL_MM,
@@ -1013,7 +1009,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _field_types.clear()
     _excluded_procedures.clear()
     _all_indices.clear()
-    _setup.update(collection=None, shards=1, replicas=0, sorted=_declares_index_sort(source_dir))
+    _setup.update(collection=None, shards=1, replicas=0,
+                  sorted=_declares_index_sort(source_dir) or _declares_fast_settings(source_dir))
     _collections_with_objects.clear()
     set_nested_fields_present(False)
     set_nested_leaf_types({})
@@ -1110,6 +1107,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _rename_corpus_target(output_dir)
     _name_solr_in_descriptions(output_dir)
     _sort_indexes(output_dir, issues, source_dir)
+    _fast_indexes(output_dir, issues)
     _write_tasks_per_collection(output_dir)
     _remove_excluded_tasks(output_dir, _setup["collection"] or os.path.basename(os.path.abspath(source_dir)), issues, skipped,
                            os.path.basename(os.path.abspath(source_dir)))
@@ -2377,6 +2375,148 @@ def _sort_indexes(output_dir: str, issues: list, source_dir: str = None):
                         if "index.sort.field" in f.read():
                             issues.append(f"{entry}: the index sort it declares was not applied: only a sort named in a "
                                           "procedure's index settings is carried over, and every procedure here runs on an unsorted collection")
+
+
+# Index settings of a procedure that OpenSearch uses to make indexing faster, and the form each takes in Solr: the refresh interval is
+# the soft commit interval, the translog size that forces a flush is the size of the transaction log that forces a hard commit
+# (`autoCommit/maxSize`, a solrconfig.xml setting: the Config API refuses it), the shard count is the collection's `num_shards`.
+_FAST_SETTINGS = re.compile(
+    r"default_index_settings\s*=\s*\{[^%]*?\"index\.(?:refresh_interval|translog\.flush_threshold_size)\"")
+_FAST_KEYS = ("index.refresh_interval", "index.translog.flush_threshold_size", "index.number_of_shards")
+_INTERVAL = re.compile(r"^(-?\d+)\s*(ms|s|m|h)?$")
+_SHARDS = re.compile(r'"index\.number_of_shards"\s*:\s*(?:number_of_shards\s*\|\s*default\((\d+)\)|(\d+))')
+_SOFT_COMMIT = "<maxTime>${solr.autoSoftCommit.maxTime:-1}</maxTime>"
+_AUTO_COMMIT = re.compile(r"(<autoCommit>\s*<maxTime>[^<]*</maxTime>)")
+
+
+def _declares_fast_settings(source_dir: str) -> bool:
+    """Whether a file of the workload gives a procedure a refresh interval or a translog size in its index settings."""
+    for root, _dirs, files in os.walk(source_dir):
+        for entry in files:
+            if entry.endswith(".json"):
+                try:
+                    with open(os.path.join(root, entry), encoding="utf-8") as f:
+                        if _FAST_SETTINGS.search(f.read()):
+                            return True
+                except (OSError, UnicodeDecodeError):
+                    continue
+    return False
+
+
+def _interval_millis(value: str):
+    """The OpenSearch time value in milliseconds, or None when it is not a plain number with a unit."""
+    found = _INTERVAL.match(value.strip())
+    if not found:
+        return None
+    return int(found.group(1)) * {None: 1, "ms": 1, "s": 1000, "m": 60000, "h": 3600000}[found.group(2)]
+
+
+def _fast_indexes(output_dir: str, issues: list):
+    """
+    Give each procedure whose index settings carry a refresh interval or a translog flush size a config set with the same
+    two intervals in Solr's terms, and the shard count it asks for as ``num_shards``, so that it measures fast indexing
+    under the settings it names. A setting that cannot be carried (a value that is not plain, a config set whose update handler
+    was changed, several collections) leaves the procedure out with the reason, as a procedure run under the defaults would
+    measure something else and still succeed. Another index setting in the same block (a codec, say) is reported and not carried. A procedure that also sorts the index is left to
+    the sort, which does not carry these settings, and the report says so.
+    """
+    collection = _setup["collection"]
+    base = os.path.join(output_dir, "configsets", collection or "")
+    made = {}
+    candidates = [(root, entry) for root, _dirs, files in os.walk(os.path.join(output_dir, "test_procedures")) for entry in files]
+    candidates.append((output_dir, "workload.json"))
+    for root, entry in candidates:
+        path = os.path.join(root, entry)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        spans = _object_spans(text)
+        edits = []
+
+        def refuse(position, why):
+            procedure = _enclosing_procedure(text, spans, position)
+            if procedure:
+                _excluded_procedures[procedure] = f"its index settings were not applied: {why}"
+                issues.append(f"procedure '{procedure}' is left out: its index settings were not applied: {why}")
+            else:
+                issues.append(f"{entry}: the index settings were not applied: {why}")
+
+        for opening in _INDEX_SETTINGS_WITH.finditer(text):
+            start = opening.end()
+            end = _closing_brace(text, start)
+            if end is None:
+                continue
+            body = text[start:end]
+            if '"index.refresh_interval"' not in body and '"index.translog.flush_threshold_size"' not in body:
+                continue
+            if '"index.sort.field"' in body:
+                issues.append(f"{entry}: the refresh interval or translog size next to an index sort was not applied; "
+                              "the sort is carried over and these two are not")
+                continue
+            if not collection or not os.path.isfile(os.path.join(base, "solrconfig.xml")):
+                refuse(start, "the workload has no single collection whose config set could take them")
+                continue
+            keys = set(re.findall(r'"(index\.[\w.]+)"\s*:', body))
+            other = sorted(keys - set(_FAST_KEYS))
+            if other:
+                issues.append(f"{entry}: the index setting(s) {', '.join(other)} next to the refresh interval or translog size "
+                              "are not carried over")
+            soft = hard = None
+            has_refresh, refresh = _literal_setting(body, "index.refresh_interval")
+            if has_refresh:
+                millis = _interval_millis(refresh[0]) if refresh else None
+                if millis is None:
+                    refuse(start, "the refresh interval is not a plain time value")
+                    continue
+                soft = millis
+            has_translog, translog = _literal_setting(body, "index.translog.flush_threshold_size")
+            if has_translog:
+                if not translog or not re.match(r"^\d+\s*(b|kb|mb|gb|k|m|g)$", translog[0].strip(), re.I):
+                    refuse(start, "the translog flush size is not a plain size")
+                    continue
+                hard = translog[0].strip()
+            shards = _SHARDS.search(body)
+            if "index.number_of_shards" in keys and not shards:
+                refuse(start, "the shard count is not a plain value")
+                continue
+            key = (soft, hard)
+            if key not in made:
+                with open(os.path.join(base, "solrconfig.xml"), encoding="utf-8") as f:
+                    new_config = f.read()
+                if soft is not None and soft > 0:
+                    if _SOFT_COMMIT not in new_config:
+                        refuse(start, "the config set has no soft commit interval to set")
+                        continue
+                    new_config = new_config.replace(_SOFT_COMMIT, f"<maxTime>{soft}</maxTime>", 1)
+                if hard is not None:
+                    if not _AUTO_COMMIT.search(new_config):
+                        refuse(start, "the config set has no automatic hard commit to size")
+                        continue
+                    new_config = _AUTO_COMMIT.sub(lambda m: m.group(1) + f"\n      <maxSize>{hard}</maxSize>", new_config, count=1)
+                suffix = "_fast" + (f"_{len(made) + 1}" if made else "")
+                target = os.path.join(output_dir, "configsets", collection + suffix)
+                shutil.copytree(base, target)
+                with open(os.path.join(target, "solrconfig.xml"), "w", encoding="utf-8") as f:
+                    f.write(new_config)
+                made[key] = suffix
+                parts = ([f"a soft commit every {soft} ms"] if soft and soft > 0 else []) \
+                    + ([f"a hard commit when the log passes {hard}"] if hard else [])
+                issues.append(f"config set {collection + suffix}: {' and '.join(parts) or 'no change'}, as {entry} asks")
+            name = collection + made[key]
+            insertion = f', configset_path="configsets/{name}", configset_name="{name}"'
+            if shards:
+                insertion += f", num_shards=num_shards | default({shards.group(1) or shards.group(2)})"
+            edits.append((text.index("%}", end), insertion + " "))
+        new_text = text
+        for position, insertion in sorted(edits, reverse=True):
+            before = new_text[:position].rstrip()
+            new_text = before + insertion.rstrip() + " " + new_text[position:]
+        new_text = _DELETE_BEFORE_SORT.sub(lambda m: '{% with configset_name="' + m.group("name") + '" %}' + m.group("delete")
+                                           + "{% endwith %}" + m.group("gap") + m.group("block"), new_text)
+        if new_text != text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new_text)
 
 
 _CORPUS_TARGET_KEY = re.compile(r'"target-index"(\s*:)')
