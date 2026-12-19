@@ -6348,6 +6348,35 @@ class TestGeoDistanceAndPolygon(unittest.TestCase):
         self.assertNotIn("ring", ops)
         self.assertIn("plain", ops)
 
+    def test_a_sort_by_distance_is_geodist_on_the_lat_lon_field_in_either_order(self):
+        for order in ("asc", "desc"):
+            clause = {"_geo_distance": {"location": [7.0, 55.0], "order": order, "unit": "km"}}
+            ops, schema = self._convert({"nearest": {"size": 10, "query": {"match_all": {}}, "sort": [clause]}})
+            self.assertEqual("geodist(location_ll,55,7) %s" % order, ops["nearest"]["body"]["sort"])
+            self.assertIn('<field name="location_ll" type="location_ll"', schema)
+
+    def test_a_sort_by_distance_defaults_to_ascending_and_reads_any_origin_form(self):
+        for origin in ("55.0, 7.0", {"lat": 55, "lon": 7}, [7.0, 55.0]):
+            ops, _schema = self._convert({"nearest": {"size": 10, "query": {"match_all": {}}, "sort": [{"_geo_distance": {"location": origin}}]}})
+            self.assertEqual("geodist(location_ll,55,7) asc", ops["nearest"]["body"]["sort"])
+
+    def test_a_sort_by_distance_goes_beside_the_other_sorts(self):
+        sort = [{"_geo_distance": {"location": [7.0, 55.0], "order": "asc"}}, {"_score": "desc"}]
+        ops, _schema = self._convert({"nearest": {"size": 10, "query": {"match_all": {}}, "sort": sort}})
+        self.assertEqual("geodist(location_ll,55,7) asc, score desc", ops["nearest"]["body"]["sort"])
+
+    def test_a_sort_by_distance_with_a_setting_that_is_not_translated_is_left_out(self):
+        for extra in ({"distance_type": "plane"}, {"mode": "max"}, {"ignore_unmapped": True}, {"order": "up"}):
+            clause = {"_geo_distance": dict({"location": [7.0, 55.0]}, **extra)}
+            ops, _schema = self._convert({"plain": {"query": {"match_all": {}}}, "nearest": {"size": 10, "query": {"match_all": {}}, "sort": [clause]}})
+            self.assertNotIn("nearest", ops, extra)
+            self.assertIn("plain", ops)
+
+    def test_a_sort_by_distance_from_a_geohash_origin_is_left_out(self):
+        ops, _schema = self._convert({"plain": {"query": {"match_all": {}}},
+                                      "nearest": {"size": 10, "query": {"match_all": {}}, "sort": [{"_geo_distance": {"location": "u1h"}}]}})
+        self.assertNotIn("nearest", ops)
+
 
 class TestGeoShapeQuery(unittest.TestCase):
     """The two geo_shape operations of geopointshape: an envelope and a polygon, the default relation, on a field Solr reads as RPT."""

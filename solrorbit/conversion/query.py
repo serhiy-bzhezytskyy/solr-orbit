@@ -128,6 +128,11 @@ def extract_sort_parameter(body: dict) -> str:
         elif isinstance(clause, dict):
             pairs = []
             for field, order_info in clause.items():
+                if field == "_geo_distance":
+                    geo_sort = _geo_distance_sort(order_info)
+                    if geo_sort:
+                        solr_sorts.append(geo_sort)
+                    continue
                 if isinstance(order_info, dict) and isinstance(order_info.get("nested"), dict):
                     nested_sort = _nested_sort(field, order_info)
                     if nested_sort:
@@ -155,6 +160,41 @@ def extract_sort_parameter(body: dict) -> str:
 # ---------------------------------------------------------------------------
 # Internal helper functions
 # ---------------------------------------------------------------------------
+
+_GEO_SORT_SETTINGS = {"order", "unit", "distance_type"}
+
+
+def _geo_distance_sort(order_info):
+    """An OpenSearch ``_geo_distance`` sort as ``geodist(<field>_ll,lat,lon) <order>`` on the LatLonPointSpatialField companion, or None
+    when it cannot be written.
+
+    OpenSearch's sort and Solr's ``geodist`` both take Lucene's haversine over the quantized point, so the order is the same; the unit
+    only scales the value, which does not change the order. A ``mode``, a distance type other than arc, ``ignore_unmapped`` and
+    ``validation_method`` are not translated. Without this the clause would be written as a sort on a field named ``_geo_distance``,
+    which Solr refuses with HTTP 400.
+    """
+    points = [name for name in order_info if name not in _GEO_SORT_SETTINGS] if isinstance(order_info, dict) else []
+    order = order_info.get("order", "asc") if isinstance(order_info, dict) else None
+    if (len(points) != 1 or order not in ("asc", "desc") or order_info.get("distance_type", "arc") != "arc"
+            or set(order_info) - _GEO_SORT_SETTINGS - set(points)):
+        message = ("a _geo_distance sort with %r is not translated: only one origin with an order, a unit and the arc distance type "
+                   "are written as geodist()" % (order_info,))
+        if _strict.get():
+            raise UntranslatableError(message)
+        logger.warning(message)
+        return None
+    try:
+        lat, lon = _lat_lon(order_info[points[0]], "the origin of a _geo_distance sort")
+    except (UntranslatableError, ValueError) as error:
+        if _strict.get():
+            raise UntranslatableError(str(error))
+        logger.warning("%s", error)
+        return None
+    _TRANSLATION_NOTES.add(
+        "a _geo_distance sort is written as geodist(<field>%s,lat,lon) on the LatLonPointSpatialField companion; Solr returns the value "
+        "as a float32, so a field that lists the distance shows it less exactly than OpenSearch's double" % GEO_POINT_LATLON_SUFFIX)
+    return "geodist(%s%s,%s,%s) %s" % (normalize_field_name(points[0]), GEO_POINT_LATLON_SUFFIX, "%.12g" % lat, "%.12g" % lon, order)
+
 
 # The score modes of a block join for each OpenSearch sort mode (``sum`` is the block join's ``total``).
 _BLOCK_JOIN_SCORE = {"min": "min", "max": "max", "avg": "avg", "sum": "total"}

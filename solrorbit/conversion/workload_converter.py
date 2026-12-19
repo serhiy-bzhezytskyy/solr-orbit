@@ -1358,6 +1358,12 @@ def _collect_geo_ll_fields(rendered_workload) -> set:
             grid = node.get("geotile_grid")
             if isinstance(grid, dict) and isinstance(grid.get("field"), str):
                 found.add(normalize_field_name(grid["field"]))
+            sort = node.get("sort")
+            for clause in (sort if isinstance(sort, list) else [sort]):
+                geo_sort = clause.get("_geo_distance") if isinstance(clause, dict) else None
+                if isinstance(geo_sort, dict):
+                    found.update(normalize_field_name(name) for name in geo_sort
+                                 if name not in ("order", "unit", "distance_type", "mode", "validation_method", "ignore_unmapped"))
             distance = node.get("geo_distance")
             if isinstance(distance, dict):
                 if isinstance(distance.get("field"), str):
