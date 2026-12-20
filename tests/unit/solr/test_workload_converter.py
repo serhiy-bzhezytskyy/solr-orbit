@@ -985,6 +985,20 @@ class TestQueryString(unittest.TestCase):
     def test_a_request_without_a_query_string_gets_no_default_field(self):
         self.assertNotIn("params", translate_to_solr_json_dsl({"query": {"match": {"message": "monkey"}}}))
 
+    def test_a_match_of_several_words_puts_all_of_them_on_its_field(self):
+        body = translate_to_solr_json_dsl({"query": {"match": {"text": {"query": "What are some projects?"}}}}, strict=True)
+        self.assertEqual("text:(What are some projects\\?)", body["query"])
+        self.assertNotIn("params", body)
+
+    def test_a_match_of_several_words_next_to_a_neural_query_in_a_bool_keeps_its_grouping(self):
+        body = translate_to_solr_json_dsl({"query": {"bool": {"should": [
+            {"match": {"text": {"query": "best science projects"}}},
+            {"neural": {"passage_embedding": {"query_text": "best science projects", "model_id": "m", "k": 10}}}]}}}, strict=True)
+        self.assertTrue(body["query"].startswith("(text:(best science projects) _query_:"), body["query"])
+
+    def test_a_match_of_one_word_is_written_as_before(self):
+        self.assertEqual("message:monkey", translate_to_solr_json_dsl({"query": {"match": {"message": "monkey"}}})["query"])
+
     def test_a_setting_that_changes_the_answer_is_not_translated(self):
         for conf in ({"query": "a b", "default_operator": "AND"}, {"query": "a", "fields": ["message"]},
                      {"query": "agent.name:x"}, {"query": "a", "default_field": "message"}):

@@ -423,8 +423,6 @@ _EXCLUDED_PROCEDURES = {
 # Operations that exist only for a procedure left out above, by (the workload's folder, operation name): their translation would be a
 # search the procedure no longer runs, and for a `semantic` field one that asks a text field for vectors
 _LEFT_OUT_OPERATIONS = {
-    ("neural_search", "hybrid-search-bool"):
-        "no procedure runs it: a `bool` of the match and the neural query adds their scores, which is not a hybrid query",
     ("neural_search", "create-index-with-semantic-field"):
         "it creates an index with a `semantic` field; its dense form is the collection of the semantic-search procedure",
     ("neural_search", "neural-search-semantic-field"):

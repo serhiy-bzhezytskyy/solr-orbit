@@ -320,6 +320,10 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
                 # For phrase queries, wrap in quotes if not already
                 if "match_phrase" in node and not (isinstance(v, str) and v.startswith('"')):
                     return f'{field}:"{_escape_solr_phrase(v)}"'
+                # a text of several words is the OR of its terms on the field, so the field takes them all: `text:a b` would give it `a`
+                # alone and leave `b` to the default field, which a request may not have
+                if "match" in node and isinstance(v, str) and len(v.split()) > 1:
+                    return "%s:(%s)" % (field, " ".join(_escape_solr_value(term) for term in v.split()))
                 return f"{field}:{_escape_solr_value(v)}"
         # If sub is not a dict or has no valid fields, fall back
         logger.warning(
