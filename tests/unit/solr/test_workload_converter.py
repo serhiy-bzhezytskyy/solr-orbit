@@ -6478,8 +6478,58 @@ class TestSampledSearch(unittest.TestCase):
         self.assertIsNone(_sampled_search({"query": {"match_all": {}}}))
         self.assertIsNone(_sampled_search(self._body(sampler={"shard_size": 100, "max_docs_per_value": 2})))
         self.assertIsNone(_sampled_search(self._body(aggs={"s": {"sampler": {}}})))
-        two = self._body(aggs={"s": {"sampler": {}, "aggs": {"a": {"terms": {"field": "x"}}}}, "t": {"terms": {"field": "y"}}})
-        self.assertIsNone(_sampled_search(two))
+        two_samplers = self._body(aggs={"s": {"sampler": {}, "aggs": {"a": {"terms": {"field": "x"}}}},
+                                        "t": {"sampler": {}, "aggs": {"b": {"terms": {"field": "y"}}}}})
+        self.assertIsNone(_sampled_search(two_samplers))
+
+    def test_an_aggregation_next_to_the_sampler_needs_a_hybrid_query(self):
+        # outside the sample it counts over the whole result, which a plain query's facet cannot say once the sample replaces the domain
+        beside = self._body(aggs={"s": {"sampler": {}, "aggs": {"a": {"terms": {"field": "x"}}}}, "t": {"terms": {"field": "y"}}})
+        with self.assertRaises(ValueError):
+            _sampled_search(beside)
+
+    HYBRID = {"hybrid": {"queries": [{"match_phrase": {"text": {"query": "a b", "slop": 2}}},
+                                     {"neural": {"emb": {"query_text": "a b", "model_id": "", "k": 5}}}]}}
+    PIPELINE = {"phase_results_processors": [{"score-ranker-processor": {"combination": {"technique": "rrf", "rank_constant": 60}}}]}
+
+    def _hybrid(self):
+        aggs = {"sample": {"sampler": {"shard_size": 50}, "aggs": {"t": {"terms": {"field": "text", "size": 3}}}},
+                "f": {"filters": {"filters": {"one": {"match": {"text": "stock"}}}}}}
+        return {"size": 10, "_source": {"excludes": ["emb"]}, "query": self.HYBRID, "aggs": aggs}
+
+    def test_a_hybrid_query_picks_the_sample_and_the_filters_count_over_its_union(self):
+        sample, facets = _sampled_search(self._hybrid(), self.PIPELINE)
+        self.assertEqual(50, sample["size"])
+        self.assertEqual(["q0", "q1"], list(sample["request"]["queries"]))
+        self.assertEqual(["q0", "q1"], sample["request"]["params"]["combiner.query"])
+        self.assertNotIn("limit", sample["request"])
+        self.assertNotIn("shards.rows", sample["request"]["params"])  # the runner sets it to the sample size
+        self.assertEqual(0, facets["limit"])
+        self.assertEqual({"type": "terms", "field": "text", "limit": 3}, facets["facet"]["t"])
+        self.assertEqual({"query": "{!bool should=$d0 should=$d1}"}, facets["facet"]["f_one"]["domain"])
+        self.assertEqual("{!lucene}" + sample["request"]["queries"]["q0"]["lucene"]["query"], facets["params"]["d0"])
+        self.assertEqual(sample["request"]["queries"]["q1"], facets["params"]["d1"])
+        self.assertNotIn("domain", facets["facet"]["t"])  # the sampled one counts over the sample
+
+    def test_a_hybrid_sample_without_a_beside_aggregation_has_no_domain(self):
+        body = self._hybrid()
+        del body["aggs"]["f"]
+        _sample, facets = _sampled_search(body, self.PIPELINE)
+        self.assertEqual(["t"], list(facets["facet"]))
+        self.assertNotIn("params", facets)
+
+    def test_the_hybrid_operation_is_converted_and_drops_the_pipeline_name(self):
+        op = {"name": "h", "operation-type": "search", "body": self._hybrid(), "request-params": {"search_pipeline": "p"}}
+        from solrorbit.conversion.query import set_search_pipelines
+        set_search_pipelines({"p": self.PIPELINE})
+        try:
+            skipped = []
+            self.assertTrue(_convert_operation(op, [], skipped, "", ""))
+        finally:
+            set_search_pipelines({})
+        self.assertEqual("sampled-search", op["operation-type"])
+        self.assertNotIn("request-params", op)
+        self.assertEqual([], skipped)
 
     def test_the_operation_is_converted_and_not_left_out(self):
         op = {"name": "sampled", "operation-type": "search", "body": self._body()}

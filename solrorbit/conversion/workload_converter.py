@@ -3084,30 +3084,64 @@ def _convert_operations_text(text: str, issues: list, skipped: list) -> str:
 
 
 # The keys of a body that a sampled search carries: the query that picks the sample, the size of the page, the aggregations over it
-_SAMPLED_BODY_KEYS = {"query", "size", "aggs", "aggregations", "track_total_hits"}
+_SAMPLED_BODY_KEYS = {"query", "size", "aggs", "aggregations", "track_total_hits", "_source"}
 
 
-def _sampled_search(body):
-    """(sample, facet body) for a search whose only aggregation is a ``sampler`` around other aggregations, or None."""
+def _sampled_search(body, search_pipeline=None):
+    """(sample, facet body) for a search with a ``sampler`` around other aggregations, or None.
+
+    Aggregations next to the sampler run over the whole result of the query, not over the sample. That is only
+    translated for a hybrid query, whose result is the union of its sub-queries: each such facet takes that union as its
+    domain, and the sub-queries travel as the request's parameters ``d0``, ``d1``, ...
+    """
     aggs = body.get("aggs") or body.get("aggregations")
-    if not isinstance(aggs, dict) or len(aggs) != 1:
+    if not isinstance(aggs, dict):
         return None
-    (agg,) = aggs.values()
-    inner = (agg.get("aggs") or agg.get("aggregations")) if isinstance(agg, dict) else None
-    sampler = agg.get("sampler") if isinstance(agg, dict) else None
+    samplers = {k: a for k, a in aggs.items() if isinstance(a, dict) and "sampler" in a}
+    if len(samplers) != 1:
+        return None
+    (agg,) = samplers.values()
+    inner = agg.get("aggs") or agg.get("aggregations")
+    sampler = agg["sampler"]
     if not isinstance(inner, dict) or not isinstance(sampler, dict) or set(sampler) - {"shard_size"} or \
             set(agg) - {"sampler", "aggs", "aggregations"}:
         return None
+    outside = {k: a for k, a in aggs.items() if k not in samplers}
     lost = set(body) - _SAMPLED_BODY_KEYS
     if lost:
         # the sample is built from the query and the size alone, so every other key (post_filter, min_score, collapse, sort, from) would be lost
         raise ValueError("the request body key(s) %s are not translated" % sorted(lost))
-    pick = translate_to_solr_json_dsl({"query": body["query"]} if "query" in body else {}, strict=True)
-    sample = {"query": pick["query"], "size": sampler.get("shard_size", 100)}  # the sampler's default shard_size is 100
-    if pick.get("filter"):
-        sample["filter"] = pick["filter"]
+    pick = translate_to_solr_json_dsl({"query": body["query"]} if "query" in body else {}, strict=True,
+                                      search_pipeline=search_pipeline)
+    size = sampler.get("shard_size", 100)  # the sampler's default shard_size is 100
+    if "queries" in pick:
+        if not isinstance(body.get("query"), dict) or "hybrid" not in body["query"]:
+            raise ValueError("a request of several queries is a sample picker only for a hybrid query")
+        request = {k: v for k, v in pick.items() if k not in ("limit", "fields")}
+        request["params"] = {k: v for k, v in pick.get("params", {}).items() if k != "shards.rows"}  # the runner sets it
+        sample = {"request": request, "size": size}
+    else:
+        if outside:
+            raise ValueError("an aggregation next to a sampler is translated only for a hybrid query")
+        sample = {"query": pick["query"], "size": size}
+        if pick.get("filter"):
+            sample["filter"] = pick["filter"]
     # The statistics are computed over the sampled documents, which replace the query and the foreground at run time
-    facets = translate_to_solr_json_dsl({"size": body.get("size", 0), "query": {"match_all": {}}, "aggs": inner}, strict=True)
+    # the page size of a hybrid request belongs to the request that picks the sample, not to the one that counts
+    facets = translate_to_solr_json_dsl({"size": 0 if outside else body.get("size", 0), "query": {"match_all": {}}, "aggs": inner}, strict=True)
+    if outside:
+        domain, params = [], {}
+        for i, name in enumerate(pick["queries"]):
+            text = pick["queries"][name]
+            params["d%d" % i] = "{!lucene}" + text["lucene"]["query"] if isinstance(text, dict) else text
+            domain.append("should=$d%d" % i)
+        wide = translate_to_solr_json_dsl({"size": 0, "query": {"match_all": {}}, "aggs": outside}, strict=True)
+        for facet in wide["facet"].values():
+            if facet.get("type") != "query":
+                raise ValueError("an aggregation next to a sampler is translated only as a filter")
+            facet["domain"] = {"query": "{!bool %s}" % " ".join(domain)}
+        facets["facet"].update(wide["facet"])
+        facets["params"] = dict(facets.get("params", {}), **params)
     return sample, facets
 
 
@@ -4292,12 +4326,16 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
             op["body"] = translated
         elif _is_opensearch_body(body):
             try:
-                sampled = _sampled_search(body)
-                if sampled:
-                    op["operation-type"], op["sample"], op["body"] = "sampled-search", sampled[0], sampled[1]
-                    return True
                 # a hybrid query is combined by the search pipeline the request names; Solr's request carries the combination itself
                 pipeline = (op.get("request-params") or {}).get("search_pipeline")
+                sampled = _sampled_search(body, pipeline)
+                if sampled:
+                    op["operation-type"], op["sample"], op["body"] = "sampled-search", sampled[0], sampled[1]
+                    if pipeline is not None:
+                        op["request-params"].pop("search_pipeline")
+                        if not op["request-params"]:
+                            del op["request-params"]
+                    return True
                 op["body"] = translate_to_solr_json_dsl(body, strict=True, search_pipeline=pipeline)
                 if pipeline is not None:
                     op["request-params"].pop("search_pipeline")
