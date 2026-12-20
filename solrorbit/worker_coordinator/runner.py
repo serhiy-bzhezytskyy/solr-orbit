@@ -27,6 +27,7 @@
 
 import asyncio
 import contextvars
+import copy
 import datetime
 import json
 import logging
@@ -1562,7 +1563,8 @@ class SolrSampledSearch(SolrRunner):
 
     Params:
       - ``collection``, ``unique-key`` (default ``id``): the field that names a document
-      - ``sample``: ``query`` (and optionally ``filter``) that picks the sample, and ``size``, the number of documents
+      - ``sample``: ``query`` (and optionally ``filter``) that picks the sample, or ``request``, a whole JSON request that does
+        (a combined one, say), and ``size``, the number of documents
       - ``body``: the JSON request that computes the statistics; its ``query`` and ``filter`` are replaced by
         the sampled documents, and so is the foreground of a ``relatedness()`` facet (``params.fore``)
 
@@ -1577,9 +1579,17 @@ class SolrSampledSearch(SolrRunner):
         start = time.perf_counter()
 
         key = params.get("unique-key", "id")
-        pick = {"query": sample.get("query", "*:*"), "limit": sample["size"], "fields": key, "sort": "score desc"}
-        if sample.get("filter"):
-            pick["filter"] = sample["filter"]
+        if sample.get("request"):
+            # a request of its own picks the sample, such as a combined one: the order is its own, and each list of a combiner is
+            # asked for as many documents as the sample holds
+            pick = copy.deepcopy(sample["request"])
+            pick["limit"], pick["fields"] = sample["size"], key
+            if pick.get("params", {}).get("combiner"):
+                pick["params"].setdefault("shards.rows", sample["size"])
+        else:
+            pick = {"query": sample.get("query", "*:*"), "limit": sample["size"], "fields": key, "sort": "score desc"}
+            if sample.get("filter"):
+                pick["filter"] = sample["filter"]
         resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/query", pick, headers)
         resp.raise_for_status()
         ids = [doc[key] for doc in resp.json().get("response", {}).get("docs", [])]

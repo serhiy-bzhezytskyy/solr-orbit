@@ -783,6 +783,21 @@ class TestSolrSampledSearch(unittest.TestCase):
         self.assertEqual("geonameid", sc.raw_request.call_args_list[0][0][2]["fields"])
         self.assertEqual("{!terms f=geonameid}7,9", sc.raw_request.call_args_list[1][0][2]["query"])
 
+    def test_a_request_of_its_own_picks_the_sample_and_each_list_of_its_combiner_is_asked_for_the_whole_size(self):
+        request = {"queries": {"q0": "a", "q1": "b"}, "params": {"combiner": True, "combiner.query": ["q0", "q1"]}}
+        sc, result = self._run(["1", "2"], {"request": request, "size": 1000})
+        pick = sc.raw_request.call_args_list[0][0][2]
+        self.assertEqual({"queries": {"q0": "a", "q1": "b"}, "limit": 1000, "fields": "id",
+                          "params": {"combiner": True, "combiner.query": ["q0", "q1"], "shards.rows": 1000}}, pick)
+        self.assertNotIn("sort", pick)
+        self.assertEqual("{!terms f=id}1,2", sc.raw_request.call_args_list[1][0][2]["query"])
+        self.assertNotIn("shards.rows", request["params"])
+
+    def test_a_shards_rows_of_the_request_is_kept(self):
+        request = {"queries": {"q0": "a"}, "params": {"combiner": True, "shards.rows": 50}}
+        sc, _ = self._run(["1"], {"request": request, "size": 1000})
+        self.assertEqual(50, sc.raw_request.call_args_list[0][0][2]["params"]["shards.rows"])
+
     def test_it_is_registered_under_the_name_the_converter_writes(self):
         from solrorbit.worker_coordinator import runner as runner_module
         runner_module.register_default_runners()

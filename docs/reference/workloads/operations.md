@@ -168,6 +168,7 @@ Computes statistics over a sample of the query's best documents, in two requests
 | `unique-key` | `id` | Field that names a document; the sample is read and filtered by it |
 | `sample.query` | `*:*` | Query that picks the sample |
 | `sample.filter` | none | Filters that narrow the sample |
+| `sample.request` | none | A whole JSON request that picks the sample, in place of `sample.query` and `sample.filter`; a combined request is accepted. Its `limit` is `sample.size`, and when it carries a `combiner` each list is asked for `sample.size` documents (`shards.rows`), unless it sets that itself |
 | `sample.size` | required | Number of documents in the sample, for the whole collection |
 | `body` | required | The JSON request that computes the statistics over the sample |
 
