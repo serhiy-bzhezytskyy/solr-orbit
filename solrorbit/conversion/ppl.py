@@ -344,12 +344,20 @@ def _parse(query, integer_fields):
         raise PplUntranslatable("the query does not start with 'source = <index>'")
     collection = head.group(1)
     where, where_raw, group, aggs, fields, sort, limit, offset = [], [], [], None, None, [], None, None
+    evals = {}
     for stage in stages[1:]:
         word, _, rest = stage.partition(" ")
         word, rest = word.lower(), rest.strip()
         if word == "where":
             where.append(_Conditions(rest).parse())
             where_raw.append(rest)
+        elif word == "eval":
+            if aggs is not None:
+                raise PplUntranslatable("an eval after stats has no form here")
+            m = re.fullmatch(r"(\w+)\s*=\s*if\(\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", rest, re.S)
+            if not m:
+                raise PplUntranslatable("the PPL command 'eval %s' has no form here: only name = if(field <op> number, number, number)" % rest[:60])
+            evals[m.group(1)] = (normalize_field_name(_plain_name(m.group(2))), m.group(3), m.group(4), m.group(5), m.group(6))
         elif word == "stats":
             if aggs is not None:
                 raise PplUntranslatable("a second stats")
@@ -365,6 +373,10 @@ def _parse(query, integer_fields):
                 fn, arg, alias = m.group("fn").lower(), m.group("arg"), m.group("alias")
                 if alias:
                     alias = _plain_name(alias)
+                pm = re.fullmatch(r"(`[^`]+`|[A-Za-z_@][\w.@]*)\s*,\s*(\d+(?:\.\d+)?)", arg)
+                if fn in ("percentile", "percentile_approx", "perc") and pm:
+                    aggs.append([fn, "PERCENTILE(%s, %s)" % (_column(pm.group(1)), pm.group(2)), alias])
+                    continue
                 if not re.fullmatch(r"`[^`]+`|[A-Za-z_@][\w.@]*|\*|", arg):
                     raise PplUntranslatable("the aggregate '%s' takes an expression, not a field" % item.strip())
                 col = _column(arg) if arg and arg != "*" else None
@@ -411,7 +423,7 @@ def _parse(query, integer_fields):
         else:
             raise PplUntranslatable("the PPL command '%s' has no form in Solr's SQL here" % word)
 
-    return collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset
+    return collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset, evals
 
 
 def to_sql(query, integer_fields=()):
@@ -420,9 +432,13 @@ def to_sql(query, integer_fields=()):
     *integer_fields* are the names of the fields of an integer type that is not long: ``AVG`` over one is cast to DOUBLE.
     Returns (sql, collection) where the collection is a plain name or a Jinja2 expression.
     """
-    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
+    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset, evals = _parse(query, integer_fields)
     if any(isinstance(g, _Span) for g in group):
         raise PplNeedsStream("a group key span() has no form in Solr's SQL, which has no date truncation")
+    if evals:
+        raise PplNeedsStream("an eval has no form in Solr's SQL here")
+    if any(expr.startswith("PERCENTILE(") for _, expr, _ in (aggs or [])):
+        raise PplNeedsStream("a percentile has no form in Solr's SQL")
     aliases = {}
     if aggs is not None:
         select = list(group)
@@ -483,8 +499,8 @@ def to_sql(query, integer_fields=()):
 
 
 def _stream_parts(query, integer_fields):
-    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
-    return collection, jinja, where_raw, group, aggs, fields, sort, limit, offset
+    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset, evals = _parse(query, integer_fields)
+    return collection, jinja, where_raw, group, aggs, fields, sort, limit, offset, evals
 
 
 def _fl(names):
@@ -494,6 +510,53 @@ def _fl(names):
     if len(odd) > 1:
         raise PplUntranslatable("more than one field whose name is not a plain identifier in one field list: %s" % ", ".join(odd))
     return ",".join([n for n in names if n not in odd] + odd)
+
+
+_EVAL_FUNCTIONS = {">=": "gteq", ">": "gt", "<=": "lteq", "<": "lt", "=": "eq"}
+
+
+def _eval_expression(name, spec):
+    field, op, number, yes, no = spec
+    if op == "!=":
+        return "if(eq(%s,%s),%s,%s) as %s" % (field, number, no, yes, name)
+    return "if(%s(%s,%s),%s,%s) as %s" % (_EVAL_FUNCTIONS[op], field, number, yes, no, name)
+
+
+def _facet(q, keys, aggs, sort_names, limit, spans, evals):
+    """A ``facet`` expression: the metrics a stream ``rollup`` has no form of, such as a percentile. Buckets of a missing key do not exist."""
+    if spans:
+        raise PplUntranslatable("a percentile by a time span needs the window of the data, which the query does not hold")
+    if evals:
+        raise PplUntranslatable("a percentile next to an eval has no form here")
+    metrics, names = [], {}
+    for fn, expr, alias in aggs:
+        m = re.fullmatch(r"PERCENTILE\((.+), ([\d.]+)\)", expr)
+        if m:
+            metric = "per(%s,%s)" % (normalize_field_name(_plain_name(m.group(1))), m.group(2))
+        else:
+            m = re.fullmatch(r"(COUNT|SUM|MIN|MAX|AVG)\((\*|`?[^`()]+`?)\)|AVG\(CAST\((.+) AS DOUBLE\)\)|COUNT\(DISTINCT (.+)\)", expr)
+            if not m:
+                raise PplUntranslatable("the aggregate %s has no facet metric here" % expr)
+            if m.group(4):
+                metric = "countDist(%s)" % normalize_field_name(_plain_name(m.group(4)))
+            elif m.group(3):
+                metric = "avg(%s)" % normalize_field_name(_plain_name(m.group(3)))
+            else:
+                metric = "%s(%s)" % (m.group(1).lower(), "*" if m.group(2) == "*" else normalize_field_name(_plain_name(m.group(2))))
+        metrics.append(metric)
+        names[alias or ("count()" if fn == "count" else metric)] = metric
+    order = []
+    for name, desc in sort_names:
+        target = names.get(name) or (name if name in keys else None)
+        if target is None:
+            raise PplUntranslatable("the sort key '%s' is neither a group key nor an aggregate" % name)
+        order.append("%s %s" % (target, "desc" if desc else "asc"))
+    if not order:
+        if limit is not None:
+            raise PplUntranslatable("a head without a sort has no facet form")
+        order = ["%s asc" % keys[0]]
+    return 'facet(JJ_COLLECTION, q=%s, buckets=%s, bucketSorts=%s, bucketSizeLimit=%d, %s)' % (
+        _quoted(q), _quoted(",".join(keys)), _quoted(",".join(order)), limit if limit is not None else -1, ", ".join(metrics))
 
 
 def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
@@ -507,7 +570,7 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     ``min`` and ``max`` of a date field go through ``epoch()``, since the metric reads numbers only; the answer is milliseconds since the epoch.
     """
     numeric = set(integer_fields) if numeric_fields is None else set(numeric_fields)
-    collection, jinja, where_raw, group, aggs, fields, sort, limit, offset = _stream_parts(query, integer_fields)
+    collection, jinja, where_raw, group, aggs, fields, sort, limit, offset, evals = _stream_parts(query, integer_fields)
     if offset is not None:
         raise PplUntranslatable("'head N from M' has no streaming form")
     if not sort and (aggs is None or limit is not None):
@@ -529,12 +592,21 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         return "top(n=%d, %s, sort=%s)" % (n, inner, _quoted(order)), collection, jinja, []
     if not group:
         raise PplUntranslatable("an aggregate without a group key has no streaming form here")
-    metrics, names, metric_fields, epochs = [], {}, [], {}
+    if any(expr.startswith("PERCENTILE(") for _, expr, _ in aggs):
+        return _facet(q, keys, aggs, sort_names, limit, spans, evals), collection, jinja, []
+    metrics, names, metric_fields, epochs, used_evals = [], {}, [], {}, {}
     for fn, expr, alias in aggs:
         m = re.fullmatch(r"(COUNT|SUM|MIN|MAX)\((\*|`?[^`()]+`?)\)", expr)
         if not m:
             raise PplUntranslatable("the aggregate %s has no streaming metric here" % expr)
         arg = "*" if m.group(2) == "*" else normalize_field_name(_plain_name(m.group(2)))
+        if arg in evals:
+            if m.group(1) not in ("SUM", "MIN", "MAX"):
+                raise PplUntranslatable("%s of an eval has no streaming form here" % m.group(1).lower())
+            used_evals[arg] = evals[arg]
+            metrics.append("%s(%s)" % (m.group(1).lower(), arg))
+            names[(alias or "%s(%s)" % (fn, arg))] = metrics[-1]
+            continue
         if arg in date_fields:
             if m.group(1) not in ("MIN", "MAX"):
                 raise PplUntranslatable("%s of a date field has no streaming form" % m.group(1).lower())
@@ -563,10 +635,12 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     real = [k for k in keys if k not in spans]
     first = real[0] if real else next(iter(spans.values())).field
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
-        _quoted(q), _quoted(_fl(real + [s.field for s in spans.values()] + metric_fields)), _quoted("%s asc" % first))
-    if epochs or spans:
+        _quoted(q), _quoted(_fl(real + [s.field for s in spans.values()] + metric_fields + [v[0] for v in used_evals.values()])),
+        _quoted("%s asc" % first))
+    if epochs or spans or used_evals:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
+                                                         + [_eval_expression(n, v) for n, v in used_evals.items()]
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
     rolled = "hashRollup(%s, over=%s, %s)" % (search, _quoted(",".join(keys)), ", ".join(metrics))
@@ -583,7 +657,7 @@ def to_select(query, integer_fields=()):
     The SQL handler's ``SELECT *`` fails on a schema it cannot export whole, and a streaming ``search`` needs the fields named; the select
     handler returns the stored fields of the documents, as PPL does.
     """
-    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
+    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset, evals = _parse(query, integer_fields)
     if aggs is not None or fields:
         raise PplUntranslatable("only a selection of every field is written for the select handler")
     q = " AND ".join(_LuceneConditions(w).parse() for w in where_raw) or "*:*"
@@ -633,6 +707,9 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=()):
         path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
         note = ("Written as a streaming expression over /export, since Solr's SQL cannot run this statement (%s). The columns are named after "
                 "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL." % sql_refusal)
+        if "per(" in expr:
+            note += (" A percentile is Solr's t-digest estimate: on a group of a few hundred values at p99 it can lie far from OpenSearch's, "
+                     "which returned the exact nearest-rank value there (0.262 against Solr's 1.36 on a group of 182).")
         if left_out:
             note += " The sort leaves out the numeric group keys %s, which Solr's sort cannot compare with NULL; equal counts come in Solr's order." % ", ".join(left_out)
         return path, note

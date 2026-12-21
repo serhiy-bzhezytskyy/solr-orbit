@@ -247,3 +247,38 @@ class TestSpan(unittest.TestCase):
         for unit in ("1M", "1w", "1y"):
             with self.assertRaises(ppl.PplUntranslatable):
                 ppl.request("source = T | stats count() by span(`@timestamp`, %s)" % unit, set(), {"@timestamp"}, {"@timestamp"})
+
+
+class TestPercentileAndEval(unittest.TestCase):
+    def _expr(self, query):
+        path, note = ppl.request(query, set(), {"@timestamp", "code"}, {"@timestamp"})
+        self.assertIn("/stream?expr=", path)
+        return urllib.parse.unquote_plus(path.split("expr=", 1)[1]), note
+
+    def test_a_percentile_is_a_facet_metric_and_the_note_says_it_is_an_estimate(self):
+        expr, note = self._expr("source = T | where lat > 0 | stats count() as n, avg(lat) as a, percentile(lat, 99) as p by ip | sort - a")
+        self.assertTrue(expr.startswith("facet("))
+        self.assertIn('buckets="ip"', expr)
+        self.assertIn('bucketSorts="avg(lat) desc"', expr)
+        self.assertIn("bucketSizeLimit=-1", expr)
+        self.assertIn("per(lat,99)", expr)
+        self.assertIn("t-digest", note)
+
+    def test_percentile_approx_takes_the_same_form(self):
+        expr, _ = self._expr("source = T | stats percentile_approx(lat, 95) as p, count() as c by code | sort code | head 5")
+        self.assertIn("per(lat,95)", expr)
+        self.assertIn("bucketSizeLimit=5", expr)
+
+    def test_a_percentile_by_a_span_is_refused_since_the_window_is_not_in_the_query(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | stats percentile(lat, 50) as p by span(`@timestamp`, 5m)", set(), {"@timestamp"}, {"@timestamp"})
+
+    def test_an_if_eval_summed_in_a_grouping_is_a_computed_column(self):
+        expr, _ = self._expr("source = T | eval bad = if(code >= 400, 1, 0) | stats count() as n, sum(bad) as e by span(`@timestamp`, 1h) as hour | sort hour")
+        self.assertIn("if(gteq(code,400),1,0) as bad", expr)
+        self.assertIn("sum(bad)", expr)
+        self.assertIn('fl="code,@timestamp"', expr)
+
+    def test_an_eval_after_stats_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | stats count() as n, sum(x) as s | eval r = round(s * 100.0 / n, 4)")
