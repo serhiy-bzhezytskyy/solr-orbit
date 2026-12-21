@@ -451,3 +451,25 @@ class TestNestedField(unittest.TestCase):
     def test_a_leaf_that_the_parent_declares_the_same_way_is_one_field(self):
         fields, _ = translate_opensearch_mapping(self.MAPPING)
         self.assertEqual(1, [name for name in fields].count("user"))
+
+
+class TestLicenceHeaderOfTheGeneratedFiles(unittest.TestCase):
+    """The workloads repository is an Apache Software Foundation project: schema.xml and solrconfig.xml carry the full header."""
+
+    def test_the_schema_and_the_solrconfig_carry_the_apache_licence_header(self):
+        import os
+        import xml.etree.ElementTree as ET
+        from solrorbit.conversion.schema import create_configset_from_schema, cleanup_configset
+        schema = generate_schema_xml({"title": {"type": "text_general"}})
+        path = create_configset_from_schema(schema, "licence_header_probe")
+        try:
+            for name in ("schema.xml", "solrconfig.xml"):
+                text = open(os.path.join(path, name), encoding="utf-8").read()
+                self.assertIn("Licensed to the Apache Software Foundation (ASF) under one or more", text, name)
+                self.assertIn("limitations under the License.", text, name)
+                self.assertLess(text.index("Licensed to the Apache"), text.index("<schema" if name == "schema.xml" else "<config"), name)
+                ET.fromstring(text.encode("utf-8"))
+            self.assertNotIn("AUTO-GENERATED", schema)
+        finally:
+            cleanup_configset(path)
+

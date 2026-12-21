@@ -48,6 +48,7 @@ from xml.sax.saxutils import escape
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
 from . import ppl
+from .schema import ASF_XML_LICENSE
 from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
@@ -4882,6 +4883,7 @@ def _embedding_chain(embeddings, flatten_documents: bool) -> str:
 
 
 _MINIMAL_SOLRCONFIG = """<?xml version="1.0" encoding="UTF-8" ?>
+@@LICENSE@@
 <config>
   <luceneMatchVersion>9.0</luceneMatchVersion>
   <dataDir>${solr.data.dir:}</dataDir>
@@ -4943,4 +4945,4 @@ _MINIMAL_SOLRCONFIG = """<?xml version="1.0" encoding="UTF-8" ?>
     </lst>
   </requestHandler>
 </config>
-"""
+""".replace("@@LICENSE@@", ASF_XML_LICENSE)
