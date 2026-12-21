@@ -486,6 +486,10 @@ def _parse(query, integer_fields):
             fields = [_column(f.strip()) for f in rest.split(",")]
             if any(not re.fullmatch(r"`[^`]+`|[A-Za-z_@][\w.@]*", f.strip()) for f in rest.split(",")):
                 raise PplUntranslatable("fields takes names only")
+        elif word == "bin" and re.search(r"\bbins\s*=", rest):
+            raise PplUntranslatable("bin with bins=N on a time field is OpenSearch's auto_date_histogram (the SQL plugin pushes it down as one): "
+                                    "the interval is chosen from the matched data while it aggregates, and Solr has no such aggregation; "
+                                    "not ported, as the DSL operations that use it are not")
         else:
             raise PplUntranslatable("the PPL command '%s' has no form in Solr's SQL here" % word)
 

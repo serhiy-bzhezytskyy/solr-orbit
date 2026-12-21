@@ -344,3 +344,15 @@ class TestCaseLabelsAsAGroupKey(unittest.TestCase):
     def test_an_aggregate_of_a_case_is_refused(self):
         with self.assertRaises(ppl.PplUntranslatable):
             ppl.request("source = T | eval b = case(a < 1, 'x') | stats sum(b) as s by c", set(), set(), set())
+
+
+class TestBinsIsTheAutoDateHistogram(unittest.TestCase):
+    def test_bin_with_bins_is_refused_with_the_reason_of_the_dsl_operations(self):
+        with self.assertRaises(ppl.PplUntranslatable) as caught:
+            ppl.request("source = T | bin `@timestamp` bins=20 | stats count() by `@timestamp`", set(), set(), {"@timestamp"})
+        self.assertIn("auto_date_histogram", str(caught.exception))
+
+    def test_another_unknown_command_keeps_its_own_message(self):
+        with self.assertRaises(ppl.PplUntranslatable) as caught:
+            ppl.request("source = T | rare a", set(), set(), set())
+        self.assertIn("'rare'", str(caught.exception))
