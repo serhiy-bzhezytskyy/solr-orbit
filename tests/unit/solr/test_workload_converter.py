@@ -189,13 +189,14 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
                 "challenges": [],
             })
             result = convert_opensearch_workload(src, dst)
-            self.assertEqual(0, len(result["issues"]))
+            self.assertEqual(["the steps that delete, create and fill the collection take the workload parameter collection_name (default 'my-index')"],
+                             result["issues"])
 
             with open(os.path.join(dst, "workload.json")) as f:
                 out = json.load(f)
             self.assertIn("collections", out)
             self.assertNotIn("indices", out)
-            self.assertEqual("my-index", out["collections"][0]["name"])
+            self.assertEqual("{{ collection_name | default('my-index') }}", out["collections"][0]["name"])
 
     def test_renames_operation_types(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
@@ -7104,7 +7105,7 @@ class TestCollectionNameParameterInTheSetup(unittest.TestCase):
             with open(os.path.join(src, "index.json"), "w") as f:
                 f.write('{"settings": {}}')
             with open(os.path.join(src, "workload.json"), "w") as f:
-                json.dump({"indices": [{"name": n, "body": "index.json"} for n in names], "challenges": []}, f)
+                json.dump({"indices": [{"name": n, "body": "index.json"} for n in names], "corpora": [{"name": names[0], "documents": []}], "challenges": []}, f)
             with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
                 f.write('{\n  "name": "default",\n  "schedule": [\n'
                         '    {% with default_index_settings={}, index_name="' + names[0] + '" %}\n'
@@ -7113,7 +7114,7 @@ class TestCollectionNameParameterInTheSetup(unittest.TestCase):
                         '    {% endwith %}\n  ]\n}')
             convert_opensearch_workload(src, dst)
             out = {}
-            for rel in ("common_operations/delete_collection.json", "common_operations/create_collection.json", "test_procedures/default.json"):
+            for rel in ("common_operations/delete_collection.json", "common_operations/create_collection.json", "test_procedures/default.json", "workload.json"):
                 path = os.path.join(dst, rel)
                 if os.path.isfile(path):
                     with open(path) as f:
@@ -7125,6 +7126,15 @@ class TestCollectionNameParameterInTheSetup(unittest.TestCase):
         self.assertIn('"collection": "{{ collection_name | default(\'c\') }}"', out["common_operations/delete_collection.json"])
         self.assertIn('"collection": "{{ collection_name | default(\'c\') }}"', out["common_operations/create_collection.json"])
         self.assertIn("collection_name=(collection_name | default('c'))", out["test_procedures/default.json"])
+
+    def test_the_collections_entry_of_workload_json_takes_the_parameter_and_a_corpus_of_the_same_name_does_not(self):
+        out = self._convert(["c"])
+        text = out["workload.json"]
+        block = re.search(r'"collections"\s*:\s*\[(.*?)\]', text, re.S).group(1)
+        self.assertIn("{{ collection_name | default('c') }}", block)
+        corpora = re.search(r'"corpora"\s*:\s*\[(.*?)\]', text, re.S).group(1)
+        self.assertIn('"name": "c"', corpora)
+        self.assertNotIn("collection_name", corpora)
 
     def test_the_rendered_setup_names_the_old_name_without_the_parameter_and_the_new_one_with_it(self):
         out = self._convert(["c"])

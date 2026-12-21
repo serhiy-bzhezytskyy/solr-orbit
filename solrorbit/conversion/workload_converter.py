@@ -2292,6 +2292,12 @@ def _rename_index_name_parameter(output_dir: str) -> list:
                     for path in unrenamed]
 
 
+def _in_collections_block(text: str, pattern, replace) -> str:
+    """Apply *pattern* only inside the ``"collections": [...]`` array of a workload.json: a corpus can carry the same name as its collection."""
+    block = re.compile(r'("collections"\s*:\s*\[)(.*?)(\])', re.S)
+    return block.sub(lambda m: m.group(1) + pattern.sub(replace, m.group(2)) + m.group(3), text, count=1)
+
+
 def _parameterise_collection_name(output_dir: str) -> list:
     """Let ``collection_name`` rename the one collection of a workload in its setup steps too.
 
@@ -2320,6 +2326,9 @@ def _parameterise_collection_name(output_dir: str) -> list:
                 text = f.read()
             new_text = literal.sub(lambda m: m.group(1) + '"{{ collection_name | default(\'%s\') }}"' % name, text)
             new_text = pinned.sub(lambda m: m.group(1) + "collection_name=(collection_name | default('%s'))" % name, new_text)
+            if entry == "workload.json" and root == output_dir:
+                new_text = _in_collections_block(new_text, re.compile(r'("name"\s*:\s*)"%s"' % quoted),
+                                                 lambda m: m.group(1) + '"{{ collection_name | default(\'%s\') }}"' % name)
             if new_text != text:
                 changed = True
                 with open(path, "w", encoding="utf-8") as f:
@@ -2359,7 +2368,7 @@ def _prefix_collection_names(output_dir: str) -> list:
                 text = f.read()
             new_text = value.sub(prefixed, text)
             if entry == "workload.json" and root == output_dir:
-                new_text = declared.sub(lambda m: m.group(1) + _PREFIX + m.group(2) + m.group(3), new_text)
+                new_text = _in_collections_block(new_text, declared, lambda m: m.group(1) + _PREFIX + m.group(2) + m.group(3))
             if new_text != text:
                 changed = True
                 with open(path, "w", encoding="utf-8") as f:
