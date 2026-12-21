@@ -6835,3 +6835,39 @@ class TestUnparseableOperationsFile(unittest.TestCase):
     def test_a_file_without_such_a_search_is_still_copied(self):
         issues = self._run('"text:a"')
         self.assertTrue(any("copied verbatim" in i for i in issues))
+
+
+class TestProceduresThatRunSqlNeedTheModule(unittest.TestCase):
+    OPERATIONS = ('{"name": "q1", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", '
+                  '"body": {"query": "source = c | stats count()"}},\n'
+                  '{"name": "s1", "operation-type": "search", "body": {"query": {"match_all": {}}}}')
+    PROCEDURES = ('{"name": "ppl", "description": "Runs PPL.", "default": true, "schedule": [{"operation": "q1"}]},\n'
+                  '{"name": "dsl", "description": "Runs DSL.", "default": false, "schedule": [{"operation": "s1"}]}')
+
+    def _convert(self, procedures=None):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        files = {"workload.json": '{"version": 2, "description": "t", "indices": [{"name": "c"}], '
+                                  '"operations": [{{ benchmark.collect(parts="operations/*.json") }}], '
+                                  '"test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+                 "operations/o.json": self.OPERATIONS, "test_procedures/p.json": procedures or self.PROCEDURES}
+        for name, text in files.items():
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "p.json"), encoding="utf-8") as f:
+            return f.read(), result
+
+    def test_the_procedure_with_a_statement_is_not_the_default_and_says_what_it_needs(self):
+        text, result = self._convert()
+        ppl_block = text[text.index('"name": "ppl"'):text.index('"name": "dsl"')]
+        self.assertIn("module sql", ppl_block)
+        self.assertIn('"default": false', ppl_block)
+        self.assertTrue(any("needs the module sql" in i for i in result["issues"]), result["issues"])
+
+    def test_a_procedure_without_one_becomes_the_default(self):
+        text, _ = self._convert()
+        dsl_block = text[text.index('"name": "dsl"'):]
+        self.assertIn('"default": true', dsl_block)
+        self.assertNotIn("module sql", dsl_block)

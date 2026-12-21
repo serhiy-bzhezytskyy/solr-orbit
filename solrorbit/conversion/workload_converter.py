@@ -371,6 +371,8 @@ _SOLR_TERMS = (
 # The test procedure that runs the significant_text operations is named after the aggregation too.
 _SOLR_TEST_PROCEDURES = {"significant-text": "relatedness"}
 _renamed_operations = {}
+# Operations written as a statement of Solr's SQL handler (a PPL query translated); a procedure that runs one needs the module sql
+_sql_operations = set()
 
 # Operations left out of the output, by name (after renaming), with the reason; filled as operations are converted
 _excluded_operations = {}
@@ -1003,6 +1005,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     set_shape_field_type(shape_field_type)
     _renamed_operations.clear()
     _renamed_operations.update(_METRICS_OPERATIONS)
+    _sql_operations.clear()
     _excluded_operations.clear()
     _search_pipeline_bodies.clear()
     _hybrid_workload[0] = _has_hybrid_query(source_dir)
@@ -1105,6 +1108,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     # --- Follow external benchmark.collect() refs and make the workload self-contained ---
     _process_external_collected_files(source_dir, output_dir, issues, skipped)
     _rename_operation_references(output_dir, _renamed_operations)
+    _mark_sql_procedures(output_dir, issues)
     _write_workloads_parts(output_dir, issues)
     _write_workloads_tasks(output_dir, issues)
     _drop_inert_keys(output_dir)
@@ -1815,6 +1819,63 @@ def _holds_opensearch_search(text):
     """Whether *text* (an operations file) defines a search whose body has a ``query`` that is an object, as OpenSearch's DSL writes it."""
     return (re.search(r'"operation-type"\s*:\s*"(?:search|paginated-search|scroll-search)"', text) is not None
             and re.search(r'"body"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?"query"\s*:\s*\{', text, re.DOTALL) is not None)
+
+
+_SQL_MODULE_NOTE = "Needs Solr started with the module sql (SOLR_MODULES=sql)."
+
+
+def _operation_names_of(text, base_dir, seen=None):
+    """The operation names a procedure's text names, in the files it collects too."""
+    seen = set() if seen is None else seen
+    names = set(re.findall(r'"operation"\s*:\s*"([^"]+)"', text))
+    for part in re.findall(r'benchmark\.collect\(\s*parts\s*=\s*"([^"]+)"', text):
+        path = os.path.normpath(os.path.join(base_dir, part))
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        with open(path, encoding="utf-8") as f:
+            names |= _operation_names_of(f.read(), os.path.dirname(path), seen)
+    return names
+
+
+def _mark_sql_procedures(output_dir, issues):
+    """A procedure that runs a statement of Solr's SQL handler is not the default and says that it needs the module sql.
+
+    Without the module the handler answers an error, so a run of the default procedure would fail on every such task."""
+    if not _sql_operations:
+        return
+    root = os.path.join(output_dir, "test_procedures")
+    for folder, _dirs, entries in os.walk(root):
+        for entry in entries:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(folder, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            spans = _object_spans(text)
+            procedures = [(a, b) for a, b in spans.items() if re.search(r'"schedule"\s*:\s*\[', text[a:b])
+                          and not any(x < a and b < y and re.search(r'"schedule"\s*:\s*\[', text[x:y]) for x, y in spans.items())]
+            edits = []
+            for a, b in procedures:
+                block = text[a:b]
+                if not (_operation_names_of(block, root) & _sql_operations):
+                    continue
+                new = re.sub(r'("default"\s*:\s*)true', r"\1false", block, count=1)
+                if _SQL_MODULE_NOTE not in new:
+                    if re.search(r'"description"\s*:\s*"', new):
+                        new = re.sub(r'("description"\s*:\s*"(?:[^"\\]|\\.)*?)"', lambda m: m.group(1) + " " + _SQL_MODULE_NOTE + '"', new, count=1)
+                    else:
+                        new = re.sub(r'("name"\s*:\s*"[^"]*",)', lambda m: m.group(1) + ' "description": "%s",' % _SQL_MODULE_NOTE, new, count=1)
+                if new != block:
+                    edits.append((a, b, new))
+                    name = re.search(r'"name"\s*:\s*"([^"]+)"', block)
+                    issues.append("procedure '%s' runs statements of Solr's SQL handler: it is not the default and needs the module sql"
+                                  % (name.group(1) if name else "?"))
+            for a, b, new in sorted(edits, reverse=True):
+                text = text[:a] + new + text[b:]
+            if edits:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
 
 
 def _process_collected_files(source_dir: str, output_dir: str, issues: list, skipped: list):
@@ -4057,7 +4118,9 @@ def _name_a_default_procedure(output_dir: str, issues: list):
         return
     # a workload whose upstream names no default: the one its README presents first, else the first left
     preferred = _DEFAULT_PROCEDURES.get(_source_name[0])
-    path, m = next(((p, hit) for p, hit in found if hit.group(2) == preferred), found[0])
+    # a procedure that needs the module sql of Solr is the default only when no other is left
+    runnable = [(p, hit) for p, hit in found if _SQL_MODULE_NOTE not in hit.group(1)] or found
+    path, m = next(((p, hit) for p, hit in runnable if hit.group(2) == preferred), runnable[0])
     text = texts[path]
     with open(path, "w", encoding="utf-8") as f:
         f.write(text[:m.start(3)] + "true" + text[m.end(3):])
@@ -4212,6 +4275,7 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
             else:
                 # the statement goes to the SQL handler, a module of Solr that has to be enabled
                 op["method"], op["path"] = "GET", sql_path
+                _sql_operations.add(op_name)
                 if note:
                     op["description"] = note
                 for key in ("body", "body-params"):
