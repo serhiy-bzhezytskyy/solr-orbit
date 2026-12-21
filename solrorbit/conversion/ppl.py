@@ -160,6 +160,9 @@ class _Conditions:
         return "(" + inner + ")" if " OR " in inner else inner
 
     def _like(self, field, pattern):
+        if any(ch.isalpha() for ch in pattern):
+            raise PplNeedsStream("like() ignores case in PPL, LIKE in Solr's SQL does not and LOWER() has no form there: "
+                                 "the select handler and a streaming search read it as a case-insensitive Lucene regular expression")
         return "%s LIKE %s" % (field, pattern)
 
     def _null(self, field, is_null):
@@ -656,11 +659,12 @@ def _facet(q, keys, aggs, sort_names, limit, spans, evals):
         if m:
             metric = "per(%s,%s)" % (normalize_field_name(_plain_name(m.group(1))), m.group(2))
         else:
-            m = re.fullmatch(r"(COUNT|SUM|MIN|MAX|AVG)\((\*|`?[^`()]+`?)\)|AVG\(CAST\((.+) AS DOUBLE\)\)|COUNT\(DISTINCT (.+)\)", expr)
+            distinct = re.fullmatch(r"COUNT\(DISTINCT (.+)\)", expr)
+            m = distinct or re.fullmatch(r"(COUNT|SUM|MIN|MAX|AVG)\((\*|`?[^`()]+`?)\)|AVG\(CAST\((.+) AS DOUBLE\)\)", expr)
             if not m:
                 raise PplUntranslatable("the aggregate %s has no facet metric here" % expr)
-            if m.group(4):
-                metric = "countDist(%s)" % normalize_field_name(_plain_name(m.group(4)))
+            if distinct:
+                metric = "countDist(%s)" % normalize_field_name(_plain_name(distinct.group(1)))
             elif m.group(3):
                 metric = "avg(%s)" % normalize_field_name(_plain_name(m.group(3)))
             else:
@@ -719,8 +723,17 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         inner = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_quoted(q), _quoted(_fl(wanted + [s for s, _ in sort_names])), _quoted(order))
         return "top(n=%d, %s, sort=%s)" % (n, inner, _quoted(order)), collection, jinja, []
     if not group:
-        raise PplUntranslatable("an aggregate without a group key has no streaming form here")
-    if any(expr.startswith("PERCENTILE(") for _, expr, _ in aggs):
+        metrics = []
+        for _, expr, _ in aggs:
+            m = re.fullmatch(r"(COUNT|SUM|MIN|MAX)\((\*|`?[^`()]+`?)\)", expr)
+            arg = None if not m else ("*" if m.group(2) == "*" else normalize_field_name(_plain_name(m.group(2))))
+            if not m or arg in evals or arg in date_fields:
+                raise PplUntranslatable("an aggregate without a group key has no streaming form here except count, sum, min and max of a field")
+            metrics.append("%s(%s)" % (m.group(1).lower(), arg))
+        if limit is not None or sort:
+            raise PplUntranslatable("a sort or a head after an aggregate without a group key has no streaming form")
+        return "stats(JJ_COLLECTION, q=%s, %s)" % (_quoted(q), ", ".join(metrics)), collection, jinja, []
+    if any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ")) for _, expr, _ in aggs):
         return _facet(q, keys, aggs, sort_names, limit, spans, evals), collection, jinja, []
     metrics, names, metric_fields, epochs, used_evals = [], {}, [], {}, {}
     for fn, expr, alias in aggs:

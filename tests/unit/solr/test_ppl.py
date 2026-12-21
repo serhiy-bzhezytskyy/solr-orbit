@@ -39,11 +39,19 @@ class TestPplToSql(unittest.TestCase):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE SearchPhrase IS NOT NULL GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
                          sql("source = T | where SearchPhrase != '' | stats count() as c by SearchPhrase | sort - c | head 10"))
 
-    def test_distinct_count_and_like(self):
-        self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c, COUNT(DISTINCT UserID) FROM T WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' "
-                         "GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
-                         sql("source = T | where like(Title, '%Google%') and not like(URL, '%.google.%') | stats count() as c, dc(UserID) by SearchPhrase "
-                             "| sort - c | head 10"))
+    def test_a_like_with_letters_is_not_written_as_sql_because_ppl_ignores_case_and_sql_like_does_not(self):
+        with self.assertRaises(ppl.PplNeedsStream):
+            sql("source = T | where like(Title, '%Google%') | stats count() as c by SearchPhrase | sort - c | head 10")
+        with self.assertRaises(ppl.PplNeedsStream):
+            sql("source = T | where not like(URL, '%.google.%') | stats count() as c by SearchPhrase | sort - c | head 10")
+
+    def test_a_like_without_letters_is_a_sql_like(self):
+        self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE Code LIKE '%12_4%' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+                         sql("source = T | where like(Code, '%12_4%') | stats count() as c by SearchPhrase | sort - c | head 10"))
+
+    def test_distinct_count_in_sql(self):
+        self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c, COUNT(DISTINCT UserID) FROM T WHERE SearchPhrase IS NOT NULL GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+                         sql("source = T | stats count() as c, dc(UserID) by SearchPhrase | sort - c | head 10"))
 
     def test_avg_of_an_integer_field_is_cast(self):
         self.assertEqual("SELECT AVG(CAST(ResolutionWidth AS DOUBLE)) FROM T", sql("source = T | stats avg(ResolutionWidth)", {"ResolutionWidth"}))
@@ -159,6 +167,23 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
         self.assertTrue(expr.startswith("top(n=10, search("))
         self.assertIn("{{ collection_name | default('T') }}", path)
         self.assertIn("streaming expression", note)
+
+    def test_a_grouped_like_with_a_distinct_count_goes_to_a_facet_with_count_dist(self):
+        expr, _, _ = self._expr("source = T | where like(Title, '%Google%') | stats count() as c, dc(UserID) by SearchPhrase | sort - c | head 10")
+        self.assertTrue(expr.startswith("facet("))
+        self.assertIn("countDist(UserID)", expr)
+        self.assertNotIn("DISTINCT", expr)
+        self.assertIn('q="Title:/.*[gG][oO][oO][gG][lL][eE].*/', expr)
+
+    def test_a_count_without_a_group_key_is_a_stats_source(self):
+        expr, _, _ = self._expr("source = T | where like(URL, '%google%') | stats count()")
+        self.assertEqual('stats(T, q="URL:/.*[gG][oO][oO][gG][lL][eE].*/", count(*))'.replace("T,", "{{ collection_name | default('T') }},"), expr)
+
+    def test_a_percentile_or_a_date_without_a_group_key_is_still_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.to_stream("source = T | where like(a, '%x%') | stats avg(b)")
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.to_stream("source = T | where like(a, '%x%') | stats min(d)", date_fields={"d"})
 
     def test_two_fields_named_with_an_at_sign_cannot_both_be_last(self):
         with self.assertRaises(ppl.PplUntranslatable):
