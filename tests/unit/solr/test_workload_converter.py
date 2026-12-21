@@ -27,6 +27,20 @@ import tempfile
 import unittest
 
 from solrorbit.conversion import workload_converter as convert_module
+
+
+_PREFIX_EXPRESSION = convert_module._PREFIX
+
+
+def setUpModule():
+    """The tests that read collection names out of a converted workload with several collections compare plain names; the prefix
+    expression the converter puts in front of each is switched off for them and on again in the class that tests it."""
+    convert_module._PREFIX = ""
+
+
+def tearDownModule():
+    convert_module._PREFIX = _PREFIX_EXPRESSION
+
 from solrorbit.conversion.workload_converter import (
     CONVERTED_MARKER,
     _parse_jinja_fragment,
@@ -7103,6 +7117,21 @@ class TestCollectionNameParameterInTheSetup(unittest.TestCase):
         self.assertEqual("c", env.from_string(probe).render())
         self.assertEqual("x", env.from_string(probe).render(collection_name="x"))
 
-    def test_several_collections_keep_their_names(self):
+    def test_several_collections_are_not_renamed_by_one_name(self):
         out = self._convert(["a", "b"])
         self.assertNotIn("collection_name | default('a')", "".join(out.values()))
+
+    def test_several_collections_take_a_prefix_in_the_setup_and_the_default_is_empty(self):
+        convert_module._PREFIX = _PREFIX_EXPRESSION
+        self.addCleanup(setattr, convert_module, "_PREFIX", "")
+        out = self._convert(["a", "b"])
+        env = jinja2.Environment()
+        create = out["common_operations/create_collection.json"]
+        without = env.from_string(create).render()
+        with_prefix = env.from_string(create).render(collection_prefix="p_")
+        for name in ("a", "b"):
+            self.assertIn('"collection": "%s"' % name, without)
+            self.assertIn('"collection": "p_%s"' % name, with_prefix)
+            self.assertNotIn('"collection": "%s"' % name, with_prefix)
+        self.assertIn('"configset-path"', with_prefix)
+        self.assertNotIn("p_configsets", with_prefix)

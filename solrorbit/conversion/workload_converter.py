@@ -2300,6 +2300,8 @@ def _parameterise_collection_name(output_dir: str) -> list:
     name and finds nothing. The default is the name the workload had, so a run without the parameter is unchanged. A workload that
     declares several collections is left as it is: one name cannot rename them (a prefix would have to).
     """
+    if len(_declared_collections) > 1:
+        return _prefix_collection_names(output_dir)
     if len(_declared_collections) != 1:
         return []
     name = _declared_collections[0]
@@ -2322,6 +2324,46 @@ def _parameterise_collection_name(output_dir: str) -> list:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(new_text)
     return ["the steps that delete, create and fill the collection take the workload parameter collection_name (default '%s')" % name] if changed else []
+
+
+_PREFIX = "{{ collection_prefix | default('') }}"
+
+
+def _prefix_collection_names(output_dir: str) -> list:
+    """Let ``collection_prefix`` put a prefix before every collection of a workload that declares several.
+
+    One name cannot rename several collections, a prefix can. The values of ``collection`` and ``target-collection`` (a comma
+    separated list too) and the ``name`` of each entry of ``collections`` in ``workload.json`` take the prefix, and so does the
+    config set, which the runner names after its collection. The default is empty, so a run without the parameter is unchanged.
+    The path ``configsets/<name>`` stays: it is a directory of the workload.
+    """
+    names = set(_declared_collections)
+    value = re.compile(r'("(?:collection|target-collection)"\s*:\s*")([^"]*)(")')
+
+    def prefixed(m):
+        parts = m.group(2).split(",")
+        if not all(part.strip() in names for part in parts):
+            return m.group(0)
+        return m.group(1) + ",".join(_PREFIX + part for part in parts) + m.group(3)
+
+    declared = re.compile(r'("name"\s*:\s*")(%s)(")' % "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)))
+    changed = False
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            new_text = value.sub(prefixed, text)
+            if entry == "workload.json" and root == output_dir:
+                new_text = declared.sub(lambda m: m.group(1) + _PREFIX + m.group(2) + m.group(3), new_text)
+            if new_text != text:
+                changed = True
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
+    return ["the collections take the workload parameter collection_prefix (default empty), config sets included"] if changed else []
 
 
 def _find_operation(workload, op_name):
