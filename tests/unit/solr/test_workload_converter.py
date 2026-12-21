@@ -1321,7 +1321,7 @@ class TestPluginAndGrpcOperationsAreLeftOut(unittest.TestCase):
 
     def test_a_ppl_request_is_left_out_with_the_reason(self):
         kept, skipped, excluded = self._convert({"name": "ppl-term", "operation-type": "raw-request", "path": "/_plugins/_ppl",
-                                                 "method": "POST", "body": {"query": "source = x | head 10"}})
+                                                 "method": "POST", "body": {"query": "source = x | eval y = 1 | head 10"}})
         self.assertFalse(kept)
         self.assertEqual(1, len(skipped))
         self.assertIn("PPL", excluded["ppl-term"])
@@ -1369,7 +1369,7 @@ class TestAWorkloadWhoseEveryProcedureIsLeftOutKeepsTheLoad(unittest.TestCase):
             f.write('{"operation": "load"}')
         with open(os.path.join(src, "workload.json"), "w") as f:
             f.write('{"version": 2, "indices": [], "operations": [{"name": "load", "operation-type": "search", "body": {"query": {"match_all": {}}}},'
-                    '{"name": "ppl-a", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", "body": {"query": "source = c"}}],'
+                    '{"name": "ppl-a", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", "body": {"query": "source = c | eval y = 1"}}],'
                     ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}')
         text = ('{"name": "ppl-only", "description": "Loads the corpus and runs PPL queries", "default": true, "schedule": ['
                 '{% with a=1 %} {{ benchmark.collect(parts="../common_operations/setup.json") }}, {% endwith %}'
@@ -1419,7 +1419,7 @@ class TestFilesOfLeftOutOperationsAreNotCopied(unittest.TestCase):
                              ' "test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
             # the {% if %} inside a string keeps the file from being parsed as JSON, so it is converted as text
             "operations/ppl.json": '{"name": "ppl-a", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST",'
-                                   ' "body": {"query": "source = c {% if x %}| head 1{% endif %}"}}',
+                                   ' "body": {"query": "source = c | eval y = 1 {% if x %}| head 1{% endif %}"}}',
             "operations/default.json": '{"name": "match-all", "operation-type": "search", "body": {"query": {"match_all": {}}}},'
                                        ' {"name": "grpc-a", "operation-type": "proto-search", "body": {}}',
             "test_procedures/default.json": '{"name": "main", "default": true, "schedule": [{{ benchmark.collect(parts="../../common_operations/setup.json") }},'

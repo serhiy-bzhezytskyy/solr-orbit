@@ -47,6 +47,7 @@ from xml.sax.saxutils import escape
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
+from . import ppl
 from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
@@ -138,6 +139,10 @@ def _jinja_restore(json_text: str, tokens: list) -> str:
     return _unquote_raw(json_text)
 
 
+# The Jinja2 tokens of the fragment parsed last, for an operation whose string value the translation has to read
+_jinja_tokens = []
+
+
 def _parse_jinja_fragment(text: str, wrap_array: bool = False):
     """
     Parse a text that may contain Jinja2 tokens as JSON.
@@ -153,6 +158,7 @@ def _parse_jinja_fragment(text: str, wrap_array: bool = False):
     to_parse = f"[{modified}]" if wrap_array else modified
     try:
         parsed = json.loads(to_parse)
+        _jinja_tokens[:] = tokens  # the operations read next are converted with these
         return parsed, tokens
     except json.JSONDecodeError as exc:
         raise ValueError(f"Cannot parse as JSON after Jinja2 substitution: {exc}") from exc
@@ -4191,8 +4197,29 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         return True
 
     if op_type == "raw-request" and str(op.get("path", "")).startswith("/_plugins/_ppl"):
-        logger.warning("Skipping operation '%s': %s", op_name, _PPL_REASON)
-        return _exclude(op, _PPL_REASON, skipped)
+        body = op.get("body")
+        query = body.get("query") if isinstance(body, dict) else None
+        held = re.fullmatch(r"__J_(\d+)__", query) if isinstance(query, str) else None
+        if held and int(held.group(1)) < len(_jinja_tokens):
+            query = _jinja_tokens[int(held.group(1))][0]  # a string with a template expression in it is held whole
+        reason = _PPL_REASON
+        if isinstance(query, str):
+            integers = {name for (_, name), kind in _field_types.items() if kind == "pint"}
+            try:
+                sql_path, note = ppl.request(query, integers)
+            except ppl.PplUntranslatable as exc:
+                reason = "%s; its statement in Solr's SQL was tried and refused: %s" % (_PPL_REASON, exc)
+            else:
+                # the statement goes to the SQL handler, a module of Solr that has to be enabled
+                op["method"], op["path"] = "GET", sql_path
+                if note:
+                    op["description"] = note
+                for key in ("body", "body-params"):
+                    op.pop(key, None)
+                issues.append("operation '%s' is a PPL query written as a statement of Solr's SQL handler (/sql): start Solr with the module sql" % op_name)
+                return True
+        logger.warning("Skipping operation '%s': %s", op_name, reason)
+        return _exclude(op, reason, skipped)
 
     if op_type == "create-search-pipeline" and op.get("id") and isinstance(op.get("body"), dict):
         _search_pipeline_bodies[op["id"]] = op["body"]
