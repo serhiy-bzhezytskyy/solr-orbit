@@ -21,10 +21,11 @@ operation stays out of the conversion.
 
 Conventions that Solr's SQL needs and PPL does not have:
 
+* a selection of every field is refused, since ``SELECT *`` fails on a schema with fields the handler cannot export;
 * an empty string is not indexed, so ``field != ''`` is ``field IS NOT NULL``;
 * an unaliased ``count()`` of a grouping is aliased ``c``, since the handler sorts by a named column;
 * ``AVG`` of a column of an integer type is cast to ``DOUBLE``, otherwise the handler returns the integer part;
-* a grouping without ``head`` is limited to 100 rows and a selection without ``head`` to 100000, as the handler needs a limit;
+* a selection without ``head`` is limited to 100000 rows, as the handler needs a limit; a grouping without ``head`` has none, since PPL returns every group;
 * ``head N from M`` is ``OFFSET M FETCH NEXT N ROWS ONLY``;
 * a grouping by two fields or more, or sorted by a count and a field, runs with ``aggregationMode=map_reduce``: in the default ``facet`` mode the
   handler silently drops the documents that lack one of the fields, and refuses a sort on a count and a field. ``map_reduce`` fails on a
@@ -296,11 +297,14 @@ def to_sql(query, integer_fields=()):
         if aggs and group is not None and not aggs:
             raise PplUntranslatable("stats without aggregates")
     else:
-        select = fields or ["*"]
+        if not fields:
+            # the handler's SELECT * asks for every stored field and fails on a schema whose fields it cannot all export (big5, elb_logs)
+            raise PplUntranslatable("a selection of every field has no stable form in Solr's SQL: name the fields")
+        select = fields
     order = []
     for name, desc in sort:
         plain = _plain_name(name)
-        key = aliases.get(plain, None) or _column(name)
+        key = _column(aliases[plain]) if plain in aliases else _column(name)
         order.append(key + (" DESC" if desc else " ASC" if len(sort) > 1 else ""))
     if group and not where and any(expr.startswith("COUNT(DISTINCT") for _, expr, _ in (aggs or [])):
         where.append("%s IS NOT NULL" % group[0])
@@ -315,8 +319,6 @@ def to_sql(query, integer_fields=()):
         sql += " OFFSET %d FETCH NEXT %d ROWS ONLY" % (offset, limit)
     elif limit is not None:
         sql += " LIMIT %d" % limit
-    elif group:
-        sql += " LIMIT 100"
     elif aggs is None:
         sql += " LIMIT 100000"
     keys = [_plain_name(g) for g in group]

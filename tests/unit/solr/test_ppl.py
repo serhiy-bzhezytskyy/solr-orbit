@@ -31,8 +31,8 @@ class TestPplToSql(unittest.TestCase):
         self.assertEqual("SELECT UserID, COUNT(*) AS c FROM T GROUP BY UserID ORDER BY c DESC LIMIT 10",
                          sql("source = T | stats count() by UserID | sort - `count()` | head 10"))
 
-    def test_a_grouping_without_head_is_limited(self):
-        self.assertTrue(sql("source = T | where AdvEngineID!=0 | stats count() by AdvEngineID | sort - `count()`").endswith("LIMIT 100"))
+    def test_a_grouping_without_head_returns_every_group(self):
+        self.assertNotIn("LIMIT", sql("source = T | where AdvEngineID!=0 | stats count() by AdvEngineID | sort - `count()`"))
 
     def test_the_empty_string_is_not_indexed(self):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE SearchPhrase IS NOT NULL GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
@@ -52,7 +52,7 @@ class TestPplToSql(unittest.TestCase):
         self.assertTrue(sql("source = T | stats count() as p by URL | sort - p | head 10 from 1000").endswith("OFFSET 1000 FETCH NEXT 10 ROWS ONLY"))
 
     def test_a_timestamp_is_written_as_solr_reads_a_date(self):
-        self.assertIn("'2023-01-01T00:00:00Z'", sql("source = T | where `@timestamp` >= '2023-01-01 00:00:00' | head 1"))
+        self.assertIn("'2023-01-01T00:00:00Z'", sql("source = T | where `@timestamp` >= '2023-01-01 00:00:00' | fields id | head 1"))
 
     def test_the_collection_template_is_kept_and_named_collection_name(self):
         collection, _ = ppl.statement("source = {{index_name | default('clickbench')}} | stats count()")
@@ -93,7 +93,7 @@ class TestStatementsTheHandlerNeedsSpecially(unittest.TestCase):
     def test_an_offset_on_a_grouping_carries_the_note_about_the_defect(self):
         _, note = ppl.request("source = T | stats count() as p by URL | sort - p | head 10 from 1000")
         self.assertIn("drops OFFSET", note)
-        self.assertIsNone(ppl.request("source = T | head 10 from 5")[1])
+        self.assertIsNone(ppl.request("source = T | fields id | head 10 from 5")[1])
 
 
 class TestWhatIsNotReadIsNotDropped(unittest.TestCase):
@@ -102,3 +102,14 @@ class TestWhatIsNotReadIsNotDropped(unittest.TestCase):
             with self.assertRaises(ppl.PplUntranslatable) as caught:
                 sql(query)
             self.assertIn("Jinja2", str(caught.exception))
+
+
+class TestSelectionsAndAliases(unittest.TestCase):
+    def test_every_field_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable) as caught:
+            sql("source = T | head 10")
+        self.assertIn("name the fields", str(caught.exception))
+
+    def test_a_reserved_alias_is_quoted_in_the_sort_too(self):
+        self.assertEqual("SELECT client_ip, COUNT(*) AS `count` FROM T GROUP BY client_ip ORDER BY `count` DESC",
+                         sql("source = T | stats count() as count by client_ip | sort - count"))
