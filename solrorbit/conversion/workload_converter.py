@@ -1195,7 +1195,15 @@ _ZONELESS_DATE_FIELDS = {"sonested": ("creationDate", "date")}
 _BOUND_DEFAULTS = {"noaa": {"date_range_start": "1997-05-19T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z",
                             "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"},
                    # the same corpus; its histogram is monthly (calendar_interval 1M), so the first bucket starts on the first of a month
-                   "noaa_semantic_search": {"date_range_start": "1997-05-01T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z"}}
+                   "noaa_semantic_search": {"date_range_start": "1997-05-01T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z"},
+                   # Measured on the full corpus of each (big5-histogram-bounds and http_logs notes): the first and last hour that hold a
+                   # document, the lowest and highest metrics.size (1000 to 9999) and size (0 to 2891900 plus the last bucket)
+                   "big5": {"date_range_start": "2023-01-01T00:00:00Z", "date_range_end": "2023-01-13T02:00:00Z",
+                            "metrics_size_histogram_start": "1000", "metrics_size_histogram_end": "10000"},
+                   "http_logs": {"date_range_start": "1998-04-30T19:00:00Z", "date_range_end": "1998-06-14T21:00:00Z",
+                                 "size_histogram_start": "0", "size_histogram_end": "2891900"},
+                   "nested": {"date_range_start": "2008-07-01T00:00:00Z", "date_range_end": "2016-04-01T00:00:00Z"},
+                   "pmc": {"date_range_start": "2006-02-01T00:00:00Z", "date_range_end": "2016-05-01T00:00:00Z"}}
 
 # The collections whose mapping has objects: their documents are nested JSON, and Solr's /update reads an object as an atomic
 # update, while /update/json/docs flattens it into one document, with the leaves named by their path joined with a dot.

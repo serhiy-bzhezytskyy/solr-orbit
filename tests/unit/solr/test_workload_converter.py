@@ -5612,6 +5612,19 @@ class TestBoundDefaults(unittest.TestCase):
         self.assertEqual("{{ TAVG_histogram_end | default('2730') }}", facets["t"]["end"])
 
 
+    def test_the_workloads_whose_histograms_have_no_bounds_in_their_queries_carry_their_measured_data_range(self):
+        from solrorbit.conversion.query import set_bound_defaults
+        from solrorbit.conversion.workload_converter import _BOUND_DEFAULTS
+        aggs = {"d": {"date_histogram": {"field": "date", "calendar_interval": "1h"}}, "n": {"histogram": {"field": "metrics.size", "interval": 100}}}
+        set_bound_defaults(_BOUND_DEFAULTS["big5"])
+        facets = _convert_aggregations_to_facets(aggs)
+        self.assertEqual("{{ date_range_end | default('2023-01-13T02:00:00Z') }}", facets["d"]["end"])
+        self.assertEqual("{{ metrics_size_histogram_start | default('1000') }}", facets["n"]["start"])
+        for workload in ("http_logs", "nested", "pmc"):
+            self.assertIn("date_range_start", _BOUND_DEFAULTS[workload])
+            self.assertIn("date_range_end", _BOUND_DEFAULTS[workload])
+
+
 class TestTopHitsOfTheWholeRequest(unittest.TestCase):
     BODY = {"size": 0, "query": {"range": {"station.elevation": {"gt": 1000}}},
             "aggs": {"last_temp": {"top_hits": {"size": 1, "sort": {"date": "desc"}, "stored_fields": "_none_", "docvalue_fields": ["TMAX"]}}}}
