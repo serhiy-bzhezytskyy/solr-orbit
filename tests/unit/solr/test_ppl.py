@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import unittest
+import urllib.parse
 
 from solrorbit.conversion import ppl
 
@@ -141,3 +142,51 @@ class TestNoModeRunsIt(unittest.TestCase):
         with self.assertRaises(ppl.PplUntranslatable):
             ppl.to_sql("source = T | stats count() as c by elb_status_code, type | sort - c, type", {"elb_status_code"})
         ppl.to_sql("source = T | stats count() as c by elb_status_code, type | sort - c", {"elb_status_code"})
+
+
+class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.TestCase):
+    def _expr(self, query, integers=(), numeric=None, dates=()):
+        path, note = ppl.request(query, set(integers), numeric, set(dates))
+        self.assertIn("/stream?expr=", path)
+        return urllib.parse.unquote_plus(path.split("expr=", 1)[1]), path, note
+
+    def test_a_selection_with_a_field_named_with_an_at_sign_puts_that_field_last_in_fl(self):
+        expr, path, note = self._expr("source = T | where like(agent, '%Safari%') | sort `@timestamp`, id | head 10 | fields url")
+        self.assertIn('fl="url,id,@timestamp"', expr)
+        self.assertIn('sort="@timestamp asc,id asc"', expr)
+        self.assertIn('qt="/export"', expr)
+        self.assertIn('q="agent:/.*[sS][aA][fF][aA][rR][iI].*/"', expr)
+        self.assertTrue(expr.startswith("top(n=10, search("))
+        self.assertIn("{{ collection_name | default('T') }}", path)
+        self.assertIn("streaming expression", note)
+
+    def test_two_fields_named_with_an_at_sign_cannot_both_be_last(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | sort `@timestamp`, `@x` | head 10 | fields a")
+
+    def test_a_grouping_by_integer_keys_sorts_by_the_count_only_and_says_which_keys_it_left_out(self):
+        expr, _, note = self._expr("source = T | stats count() as c by a, b | sort - c, a, b", integers={"a"}, numeric={"a"})
+        self.assertIn('by="count(*) desc,b asc"', expr)
+        self.assertIn("hashRollup(", expr)
+        self.assertIn("numeric group keys a", note)
+        self.assertNotIn("a asc", expr.split("by=")[1])
+
+    def test_a_sort_on_numeric_keys_alone_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | stats count() by a, b | sort a, b", {"a", "b"}, {"a", "b"})
+
+    def test_min_and_max_of_a_date_field_go_through_epoch(self):
+        expr, _, _ = self._expr("source = T | where `@timestamp` > '2026-01-01 00:00:00' | stats min(`@timestamp`) as f, count() as n by a, b | sort - n | head 5",
+                                integers={"b"}, numeric={"b"}, dates={"@timestamp"})
+        self.assertIn("select(search(", expr)
+        self.assertIn("epoch(@timestamp) as ts_timestamp", expr)
+        self.assertIn("min(ts_timestamp)", expr)
+        self.assertIn("q=\"@timestamp:{2026-01-01T00:00:00Z TO *]\"", expr)
+
+    def test_a_head_with_an_offset_has_no_streaming_form(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | stats count() as c by a, b | sort - c, a | head 5 from 5", {"a"}, {"a"})
+
+    def test_conditions_in_the_query_syntax(self):
+        expr, _, _ = self._expr("source = T | where x >= 3 and (y = 'p q' or y in ('r','s')) and not z = 'w' and u != '' | sort `@timestamp` | head 3 | fields a")
+        self.assertIn('q="(x:[3 TO *] AND (y:\\"p q\\" OR y:(\\"r\\" OR \\"s\\")) AND (*:* -z:\\"w\\") AND u:*)"', expr)

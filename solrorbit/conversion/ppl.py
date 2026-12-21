@@ -46,6 +46,10 @@ class PplUntranslatable(ValueError):
     """A PPL query that has no statement in Solr's SQL, with the reason."""
 
 
+class PplNeedsStream(PplUntranslatable):
+    """A PPL query that Solr's SQL handler cannot run but a streaming expression over /export can."""
+
+
 _TOKEN = re.compile(r"""\s*(?:(?P<tick>`[^`]*`)|(?P<str>'(?:[^'\\]|\\.)*')|(?P<num>-?\d+(?:\.\d+)?)|(?P<id>[A-Za-z_@][\w.@]*)"""
                     r"""|(?P<op><=|>=|!=|<>|=|<|>|\(|\)|,|\*|\+|-|/))""")
 _BARE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -125,22 +129,46 @@ class _Conditions:
         while self._peek() == ("id", "or"):
             self._take()
             parts.append(self._and())
-        return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+        return parts[0] if len(parts) == 1 else self._join_or(parts)
 
     def _and(self):
         parts = [self._not()]
         while self._peek() == ("id", "and"):
             self._take()
             parts.append(self._not())
+        return parts[0] if len(parts) == 1 else self._join_and(parts)
+
+    def _join_or(self, parts):
+        return "(" + " OR ".join(parts) + ")"
+
+    def _join_and(self, parts):
         return " AND ".join(parts)
+
+    def _negate(self, inner):
+        if " LIKE " in inner:
+            return inner.replace(" LIKE ", " NOT LIKE ", 1)
+        return "NOT " + inner
+
+    def _group(self, inner):
+        return "(" + inner + ")" if " OR " in inner else inner
+
+    def _like(self, field, pattern):
+        return "%s LIKE %s" % (field, pattern)
+
+    def _in(self, left, values):
+        return "%s IN (%s)" % (left, ", ".join(values))
+
+    def _compare(self, left, op, right, right_kind):
+        if right == "''":
+            if op in ("!=", "<>"):
+                return "%s IS NOT NULL" % left  # an empty string is not indexed
+            raise PplUntranslatable("a comparison with the empty string other than != has no form here")
+        return "%s %s %s" % (left, "<>" if op == "!=" else op, right)
 
     def _not(self):
         if self._peek() == ("id", "not"):
             self._take()
-            inner = self._atom()
-            if " LIKE " in inner:
-                return inner.replace(" LIKE ", " NOT LIKE ", 1)
-            return "NOT " + inner
+            return self._negate(self._atom())
         return self._atom()
 
     def _operand(self):
@@ -161,7 +189,7 @@ class _Conditions:
             inner = self._or()
             if self._take() != ("op", ")"):
                 raise PplUntranslatable("an unclosed parenthesis in a condition")
-            return "(" + inner + ")" if " OR " in inner else inner
+            return self._group(inner)
         if self._peek() == ("id", "like") and self._peek(1) == ("op", "("):
             self._take(), self._take()
             field, _ = self._operand()
@@ -170,7 +198,7 @@ class _Conditions:
             pattern, _ = self._operand()
             if self._take() != ("op", ")"):
                 raise PplUntranslatable("an unclosed like()")
-            return "%s LIKE %s" % (field, pattern)
+            return self._like(field, pattern)
         left, _ = self._operand()
         if self._peek() == ("id", "in"):
             self._take()
@@ -185,16 +213,82 @@ class _Conditions:
                     break
                 if sep != ",":
                     raise PplUntranslatable("cannot read the list of in")
-            return "%s IN (%s)" % (left, ", ".join(values))
+            return self._in(left, values)
         kind, op = self._take()
         if kind != "op" or op not in ("=", "!=", "<>", "<", "<=", ">", ">="):
             raise PplUntranslatable("cannot read the comparison '%s'" % op)
         right, right_kind = self._operand()
-        if right == "''":
+        return self._compare(left, op, right, right_kind)
+
+
+def _quoted(value):
+    return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _regex_of_like(pattern):
+    """A Lucene regular expression for a LIKE pattern; PPL's ``like`` ignores case, so a letter becomes ``[xX]``."""
+    out = []
+    for ch in pattern:
+        if ch == "%":
+            out.append(".*")
+        elif ch == "_":
+            out.append(".")
+        elif ch.isalpha():
+            out.append("[%s%s]" % (ch.lower(), ch.upper()) if ch.lower() != ch.upper() else ch)
+        elif ch.isdigit():
+            out.append(ch)
+        else:
+            out.append("\\" + ch)
+    return "".join(out)
+
+
+class _LuceneConditions(_Conditions):
+    """The same conditions as a query of Solr's standard parser, for the ``q`` of a streaming ``search``."""
+
+    def _operand(self):
+        kind, value = self._take()
+        if kind in ("tick", "id"):
+            if self._peek() == ("op", "("):
+                raise PplUntranslatable("the function '%s' in a condition has no form in a Solr query here" % value)
+            return normalize_field_name(value.strip("`")), "col"
+        if kind == "num":
+            return value, "num"
+        if kind == "str":
+            return value[1:-1], "str"
+        raise PplUntranslatable("cannot read '%s' in a condition" % value)
+
+    @staticmethod
+    def _value(raw, kind, in_range=False):
+        if kind == "str" and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", raw):
+            return raw.replace(" ", "T") + "Z"
+        return raw if kind == "num" or in_range and kind == "str" and re.fullmatch(r"[\w:.+-]+", raw) else _quoted(raw)
+
+    def _join_and(self, parts):
+        return "(" + " AND ".join(parts) + ")"
+
+    def _negate(self, inner):
+        return "(*:* -%s)" % inner
+
+    def _group(self, inner):
+        return inner if inner.startswith("(") else "(" + inner + ")"  # an OR and an AND are written in parentheses already
+
+    def _like(self, field, pattern):
+        return "%s:/%s/" % (field, _regex_of_like(pattern))
+
+    def _in(self, left, values):
+        return "%s:(%s)" % (left, " OR ".join(_quoted(v) if not re.fullmatch(r"-?\d+(\.\d+)?", v) else v for v in values))
+
+    def _compare(self, left, op, right, right_kind):
+        if right == "" and right_kind == "str":
             if op in ("!=", "<>"):
-                return "%s IS NOT NULL" % left  # an empty string is not indexed
+                return "%s:*" % left  # an empty string is not indexed
             raise PplUntranslatable("a comparison with the empty string other than != has no form here")
-        return "%s %s %s" % (left, "<>" if op == "!=" else op, right)
+        if op == "=":
+            return "%s:%s" % (left, self._value(right, right_kind))
+        if op in ("!=", "<>"):
+            return "(*:* -%s:%s)" % (left, self._value(right, right_kind))
+        v = self._value(right, right_kind, in_range=True)
+        return {">": "%s:{%s TO *]", ">=": "%s:[%s TO *]", "<": "%s:[* TO %s}", "<=": "%s:[* TO %s]"}[op] % (left, v)
 
 
 _AGG = re.compile(r"\s*(?P<fn>[a-z_]+)\s*\(\s*(?P<arg>[^()]*?)\s*\)\s*(?:as\s+(?P<alias>`[^`]+`|\w+))?\s*\Z", re.I)
@@ -204,12 +298,8 @@ def _plain_name(name):
     return name.strip().strip("`")
 
 
-def to_sql(query, integer_fields=()):
-    """The Solr SQL statement for *query*, with the collection as written in the query, or raise PplUntranslatable.
-
-    *integer_fields* are the names of the fields of an integer type that is not long: ``AVG`` over one is cast to DOUBLE.
-    Returns (sql, collection) where the collection is a plain name or a Jinja2 expression.
-    """
+def _parse(query, integer_fields):
+    """The parts of a PPL query: (collection, jinja, where as SQL, where as written, group, aggs, fields, sort, limit, offset)."""
     jinja = []
 
     def stash(m):
@@ -224,13 +314,13 @@ def to_sql(query, integer_fields=()):
     if not head:
         raise PplUntranslatable("the query does not start with 'source = <index>'")
     collection = head.group(1)
-    where, group, aggs, fields, sort, limit, offset = [], [], None, None, [], None, None
-    aliases = {}
+    where, where_raw, group, aggs, fields, sort, limit, offset = [], [], [], None, None, [], None, None
     for stage in stages[1:]:
         word, _, rest = stage.partition(" ")
         word, rest = word.lower(), rest.strip()
         if word == "where":
             where.append(_Conditions(rest).parse())
+            where_raw.append(rest)
         elif word == "stats":
             if aggs is not None:
                 raise PplUntranslatable("a second stats")
@@ -284,6 +374,17 @@ def to_sql(query, integer_fields=()):
         else:
             raise PplUntranslatable("the PPL command '%s' has no form in Solr's SQL here" % word)
 
+    return collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset
+
+
+def to_sql(query, integer_fields=()):
+    """The Solr SQL statement for *query*, with the collection as written in the query, or raise PplUntranslatable.
+
+    *integer_fields* are the names of the fields of an integer type that is not long: ``AVG`` over one is cast to DOUBLE.
+    Returns (sql, collection) where the collection is a plain name or a Jinja2 expression.
+    """
+    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
+    aliases = {}
     if aggs is not None:
         select = list(group)
         for fn, expr, alias in aggs:
@@ -311,7 +412,7 @@ def to_sql(query, integer_fields=()):
     if any(re.search(r"(?<![\w`])`?@", str(e)) for e in used):
         # Solr's fl parameter fails on a field list that starts with a field named @...: 'Error parsing fieldname: Expected identifier at
         # pos 0' (reproduced with a streaming expression and /select, without SQL). The handler puts a sorted or aggregated field first.
-        raise PplUntranslatable("a field whose name starts with @ in the selection, a sort or an aggregate: Solr's fl parameter cannot "
+        raise PplNeedsStream("a field whose name starts with @ in the selection, a sort or an aggregate: Solr's fl parameter cannot "
                                 "start with it")
     if group and not where and any(expr.startswith("COUNT(DISTINCT") for _, expr, _ in (aggs or [])):
         where.append("%s IS NOT NULL" % group[0])
@@ -331,7 +432,7 @@ def to_sql(query, integer_fields=()):
     keys = [_plain_name(g) for g in group]
     if group and len(sort) > 1 and any(k in integer_fields for k in keys):
         # facet mode refuses a sort on several keys, and map_reduce throws 'cannot be cast to java.lang.Long' on a key of an integer type
-        raise PplUntranslatable("a grouping by a field of an integer type sorted by several keys has no mode that Solr's SQL runs "
+        raise PplNeedsStream("a grouping by a field of an integer type sorted by several keys has no mode that Solr's SQL runs "
                                 "(facet refuses the sort, map_reduce fails on the key)")
     # a sort on several keys is refused in facet mode, so there it is map_reduce
 
@@ -340,6 +441,90 @@ def to_sql(query, integer_fields=()):
         # map_reduce returns 100 rows of a grouping that has no LIMIT, silently: 9,306 groups came back as 100
         sql += " LIMIT 100000"
     return sql, collection, jinja, mode, offset is not None and bool(group)
+
+
+def _stream_parts(query, integer_fields):
+    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
+    return collection, jinja, where_raw, group, aggs, fields, sort, limit, offset
+
+
+def _fl(names):
+    """A field list for a streaming ``search``: Solr's fl parser fails on a name that starts with @ when a comma follows it."""
+    names = list(dict.fromkeys(names))
+    odd = [n for n in names if not re.fullmatch(r"[A-Za-z_][\w.-]*", n)]
+    if len(odd) > 1:
+        raise PplUntranslatable("more than one field whose name is not a plain identifier in one field list: %s" % ", ".join(odd))
+    return ",".join([n for n in names if n not in odd] + odd)
+
+
+def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
+    """(streaming expression, collection, jinja, sort keys left out) for *query*, ``JJ_COLLECTION`` standing for the collection, or raise
+    PplUntranslatable.
+
+    A streaming ``search`` over ``/export`` takes the fields and the sort in the order the query gives them, so it runs what the SQL handler
+    cannot: a field named ``@...`` in the selection, and a grouping by an integer field with a sort on several keys. Two things differ from
+    PPL. ``hashRollup`` reports a missing group key as the string ``NULL``, and ``sort`` throws ``Long cannot be cast to String`` when it
+    reaches a tie between such a key and a number, so a numeric group key is left out of the sort (equal counts then come in Solr's order).
+    ``min`` and ``max`` of a date field go through ``epoch()``, since the metric reads numbers only; the answer is milliseconds since the epoch.
+    """
+    numeric = set(integer_fields) if numeric_fields is None else set(numeric_fields)
+    collection, jinja, where_raw, group, aggs, fields, sort, limit, offset = _stream_parts(query, integer_fields)
+    if offset is not None:
+        raise PplUntranslatable("'head N from M' has no streaming form")
+    if not sort:
+        raise PplUntranslatable("a streaming top needs a sort")
+    q = " AND ".join(_LuceneConditions(w).parse() for w in where_raw) or "*:*"
+    keys = [normalize_field_name(_plain_name(g)) for g in group]
+    sort_names = [(normalize_field_name(_plain_name(n)), desc) for n, desc in sort]
+    n = limit if limit is not None else 100000
+    if aggs is None:
+        if not fields:
+            raise PplUntranslatable("a selection of every field has no stable form: name the fields")
+        wanted = [normalize_field_name(_plain_name(f)) for f in fields]
+        order = ",".join("%s %s" % (name, "desc" if desc else "asc") for name, desc in sort_names)
+        inner = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_quoted(q), _quoted(_fl(wanted + [s for s, _ in sort_names])), _quoted(order))
+        return "top(n=%d, %s, sort=%s)" % (n, inner, _quoted(order)), collection, jinja, []
+    if not group:
+        raise PplUntranslatable("an aggregate without a group key has no streaming form here")
+    metrics, names, metric_fields, epochs = [], {}, [], {}
+    for fn, expr, alias in aggs:
+        m = re.fullmatch(r"(COUNT|SUM|MIN|MAX)\((\*|`?[^`()]+`?)\)", expr)
+        if not m:
+            raise PplUntranslatable("the aggregate %s has no streaming metric here" % expr)
+        arg = "*" if m.group(2) == "*" else normalize_field_name(_plain_name(m.group(2)))
+        if arg in date_fields:
+            if m.group(1) not in ("MIN", "MAX"):
+                raise PplUntranslatable("%s of a date field has no streaming form" % m.group(1).lower())
+            epochs[arg] = "ts_" + re.sub(r"\W", "_", arg).strip("_")
+            metric = "%s(%s)" % (m.group(1).lower(), epochs[arg])
+        else:
+            metric = "%s(%s)" % (m.group(1).lower(), arg)
+        metrics.append(metric)
+        names[(alias or ("count()" if fn == "count" else metric))] = metric
+        if arg != "*":
+            metric_fields.append(arg)
+    order_parts, left_out = [], []
+    for name, desc in sort_names:
+        target = names.get(name)
+        if target is None and name in keys:
+            if name in numeric:
+                left_out.append(name)
+                continue
+            target = name
+        if target is None:
+            raise PplUntranslatable("the sort key '%s' is neither a group key nor an aggregate" % name)
+        order_parts.append("%s %s" % (target, "desc" if desc else "asc"))
+    if not order_parts:
+        raise PplUntranslatable("the sort is on numeric group keys only, which a streaming sort cannot take")
+    order = ",".join(order_parts)
+    search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_quoted(q), _quoted(_fl(keys + metric_fields)), _quoted("%s asc" % keys[0]))
+    if epochs:
+        search = "select(%s, %s)" % (search, ", ".join(keys + [m for m in dict.fromkeys(metric_fields) if m not in epochs]
+                                                         + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]))
+    rolled = "sort(hashRollup(%s, over=%s, %s), by=%s)" % (search, _quoted(",".join(keys)), ", ".join(metrics), _quoted(order))
+    if limit is None:
+        return rolled, collection, jinja, left_out
+    return "top(n=%d, %s, sort=%s)" % (n, rolled, _quoted(order)), collection, jinja, left_out
 
 
 def statement(query, integer_fields=()):
@@ -353,9 +538,30 @@ def statement(query, integer_fields=()):
     return collection, sql.replace("JJ_COLLECTION", "JJCOLLJJ")
 
 
-def request(query, integer_fields=()):
-    """(the ``/solr/<collection>/sql?stmt=...`` path of the raw request, a note or None) for a PPL query."""
-    sql, collection, jinja, mode, offset_on_group = to_sql(query, integer_fields)
+def _collection_text(collection, jinja):
+    m = re.fullmatch(r"JJ(\d+)JJ", collection)
+    if m:
+        return jinja[int(m.group(1))].replace("index_name", "collection_name")
+    return "{{ collection_name | default('%s') }}" % collection
+
+
+def request(query, integer_fields=(), numeric_fields=None, date_fields=()):
+    """(the path of the raw request, a note or None) for a PPL query: ``/solr/<collection>/sql?stmt=...``, or, for a statement the handler
+    cannot run, ``/solr/<collection>/stream?expr=...``."""
+    try:
+        sql, collection, jinja, mode, offset_on_group = to_sql(query, integer_fields)
+    except PplNeedsStream as sql_refusal:
+        try:
+            expr, collection, jinja, left_out = to_stream(query, integer_fields, numeric_fields, date_fields)
+        except PplUntranslatable as exc:
+            raise PplUntranslatable("%s; a streaming expression was tried too and refused: %s" % (sql_refusal, exc))
+        collection = _collection_text(collection, jinja)
+        path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
+        note = ("Written as a streaming expression over /export, since Solr's SQL cannot run this statement (%s). The columns are named after "
+                "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL." % sql_refusal)
+        if left_out:
+            note += " The sort leaves out the numeric group keys %s, which Solr's sort cannot compare with NULL; equal counts come in Solr's order." % ", ".join(left_out)
+        return path, note
     collection, sql = statement(query, integer_fields)
     path = "/solr/%s/sql?stmt=%s" % (collection, quote_plus(sql).replace("JJCOLLJJ", collection))
     if mode:

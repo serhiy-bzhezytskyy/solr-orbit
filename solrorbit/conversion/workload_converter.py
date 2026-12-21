@@ -4269,18 +4269,23 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         if isinstance(query, str):
             integers = {name for (_, name), kind in _field_types.items() if kind == "pint"}
             try:
-                sql_path, note = ppl.request(query, integers)
+                numeric = {name for (_, name), kind in _field_types.items() if kind in ("pint", "plong", "pfloat", "pdouble", "pdate")}
+                dates = {name for (_, name), kind in _field_types.items() if kind == "pdate"}
+                sql_path, note = ppl.request(query, integers, numeric, dates)
             except ppl.PplUntranslatable as exc:
                 reason = "%s; its statement in Solr's SQL was tried and refused: %s" % (_PPL_REASON, exc)
             else:
-                # the statement goes to the SQL handler, a module of Solr that has to be enabled
                 op["method"], op["path"] = "GET", sql_path
-                _sql_operations.add(op_name)
                 if note:
                     op["description"] = note
                 for key in ("body", "body-params"):
                     op.pop(key, None)
-                issues.append("operation '%s' is a PPL query written as a statement of Solr's SQL handler (/sql): start Solr with the module sql" % op_name)
+                if "/stream?expr=" in sql_path:
+                    issues.append("operation '%s' is a PPL query written as a streaming expression over /export, which Solr runs without a module" % op_name)
+                else:
+                    # the statement goes to the SQL handler, a module of Solr that has to be enabled
+                    _sql_operations.add(op_name)
+                    issues.append("operation '%s' is a PPL query written as a statement of Solr's SQL handler (/sql): start Solr with the module sql" % op_name)
                 return True
         logger.warning("Skipping operation '%s': %s", op_name, reason)
         return _exclude(op, reason, skipped)
