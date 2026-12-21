@@ -7068,6 +7068,26 @@ class TestPplProcedureDescriptionsInSolrWords(unittest.TestCase):
         self.assertNotIn("Piped Processing", text)
         self.assertIn("written as Solr requests", text)
 
+    def test_the_description_that_names_opensearch_ppl_queries_is_reworded_too(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        files = {"workload.json": '{"version": 2, "description": "t", "indices": [{"name": "c"}], '
+                                  '"operations": [{{ benchmark.collect(parts="operations/*.json") }}], '
+                                  '"test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+                 "operations/o.json": '{"name": "ppl-count", "operation-type": "raw-request", "path": "/_plugins/_ppl", '
+                                      '"method": "POST", "body": {"query": "source = c | stats count()"}}',
+                 "test_procedures/p.json": '{"name": "ppl", "description": "Indexes it and runs OpenSearch PPL queries to benchmark it.", '
+                                           '"default": true, "schedule": [{"operation": "ppl-count"}]}'}
+        for name, text in files.items():
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "p.json"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("OpenSearch PPL", text)
+        self.assertIn("written as Solr requests", text)
+
 
 class TestCollectionNameParameterInTheSetup(unittest.TestCase):
     def _convert(self, names):

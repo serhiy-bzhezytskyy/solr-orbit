@@ -2167,6 +2167,7 @@ def _rename_test_procedures(output_dir: str, renames: dict):
 # What the procedures of the PPL operations say about themselves in OpenSearch's words, and what Solr's are
 _PPL_DESCRIPTION_WORDS = (
     ("runs PPL (Piped Processing Language) queries", "runs the PPL queries of the original, written as Solr requests (SQL handler, streaming expressions, select handler)"),
+    ("runs OpenSearch PPL queries", "runs the PPL queries of the original, written as Solr requests (SQL handler, streaming expressions, select handler)"),
     (" Requires the SQL plugin to be installed.", ""),
     ("runs a single PPL query to test SQL plugin availability", "runs a single query to test that the module sql is available"),
 )
