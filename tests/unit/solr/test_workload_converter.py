@@ -1541,6 +1541,12 @@ class TestSearchBodiesNothingNamesAreNotCopied(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(dst, "queries", "data.json")))
 
 
+    def test_an_opensearch_index_body_is_left_behind_because_the_config_set_replaces_it(self):
+        dst = self._convert({"queries/index-body.json": '{"settings": {"index": {"knn": true}}, "mappings": {"properties": {"a": {"type": "keyword"}}}}'})
+        self.assertFalse(os.path.exists(os.path.join(dst, "queries", "index-body.json")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "queries", "data.json")))
+
+
 class TestTheIndexBodyThatIsATemplate(unittest.TestCase):
     """An index whose body file is named by a template still gets the path of its config set: without it nothing uploads the config set."""
 

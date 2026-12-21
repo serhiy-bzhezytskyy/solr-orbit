@@ -4532,6 +4532,10 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
                     issues.append(f"{os.path.relpath(src_path, source_dir)}: imports osbenchmark, which Solr Orbit cannot load, so the file is not copied; "
                                   f"the operations that name its param sources or runners need a Solr Orbit version of it")
                 continue
+            if filename.endswith(".json") and _is_index_body(src_path):
+                # an OpenSearch index body (settings and mappings): the config set generated from it is what Solr reads
+                logger.info("Not copying '%s': an OpenSearch index body, replaced by a config set", src_path)
+                continue
             if filename.endswith(".json") and _is_search_body(src_path):
                 if sources is None:
                     sources = _source_texts(source_dir)
@@ -4546,6 +4550,16 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
                     shutil.copy2(src_path, dst_path)
                 except OSError as exc:
                     logger.warning("Could not copy '%s': %s", src_path, exc)
+
+
+def _is_index_body(path: str) -> bool:
+    """True for a JSON file that is an OpenSearch index body: an object with a top-level ``settings`` or ``mappings``."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and any(key in data for key in ("settings", "mappings"))
 
 
 def _is_search_body(path: str) -> bool:
