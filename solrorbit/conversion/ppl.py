@@ -42,6 +42,9 @@ from urllib.parse import quote_plus
 from .field import normalize_field_name
 
 
+SELECT_ROWS = 100000  # rows of a selection that has no head
+
+
 class PplUntranslatable(ValueError):
     """A PPL query that has no statement in Solr's SQL, with the reason."""
 
@@ -155,6 +158,9 @@ class _Conditions:
     def _like(self, field, pattern):
         return "%s LIKE %s" % (field, pattern)
 
+    def _null(self, field, is_null):
+        return "%s IS %sNULL" % (field, "" if is_null else "NOT ")
+
     def _in(self, left, values):
         return "%s IN (%s)" % (left, ", ".join(values))
 
@@ -190,6 +196,13 @@ class _Conditions:
             if self._take() != ("op", ")"):
                 raise PplUntranslatable("an unclosed parenthesis in a condition")
             return self._group(inner)
+        if self._peek()[0] == "id" and self._peek()[1].lower() in ("isnotnull", "isnull") and self._peek(1) == ("op", "("):
+            negated = self._take()[1].lower() == "isnull"
+            self._take()
+            field, _ = self._operand()
+            if self._take() != ("op", ")"):
+                raise PplUntranslatable("an unclosed isnotnull()")
+            return self._null(field, negated)
         if self._peek() == ("id", "like") and self._peek(1) == ("op", "("):
             self._take(), self._take()
             field, _ = self._operand()
@@ -274,6 +287,9 @@ class _LuceneConditions(_Conditions):
 
     def _like(self, field, pattern):
         return "%s:/%s/" % (field, _regex_of_like(pattern))
+
+    def _null(self, field, is_null):
+        return "(*:* -%s:*)" % field if is_null else "%s:*" % field
 
     def _in(self, left, values):
         return "%s:(%s)" % (left, " OR ".join(_quoted(v) if not re.fullmatch(r"-?\d+(\.\d+)?", v) else v for v in values))
@@ -401,7 +417,7 @@ def to_sql(query, integer_fields=()):
     else:
         if not fields:
             # the handler's SELECT * asks for every stored field and fails on a schema whose fields it cannot all export (big5, elb_logs)
-            raise PplUntranslatable("a selection of every field has no stable form in Solr's SQL: name the fields")
+            raise PplNeedsStream("a selection of every field has no stable form in Solr's SQL: name the fields")
         select = fields
     order = []
     for name, desc in sort:
@@ -527,6 +543,25 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     return "top(n=%d, %s, sort=%s)" % (n, rolled, _quoted(order)), collection, jinja, left_out
 
 
+def to_select(query, integer_fields=()):
+    """(query string of a /select request, collection, jinja) for a selection of every field, or raise PplUntranslatable.
+
+    The SQL handler's ``SELECT *`` fails on a schema it cannot export whole, and a streaming ``search`` needs the fields named; the select
+    handler returns the stored fields of the documents, as PPL does.
+    """
+    collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
+    if aggs is not None or fields:
+        raise PplUntranslatable("only a selection of every field is written for the select handler")
+    q = " AND ".join(_LuceneConditions(w).parse() for w in where_raw) or "*:*"
+    params = [("q", q)]
+    if sort:
+        params.append(("sort", ",".join("%s %s" % (normalize_field_name(_plain_name(n)), "desc" if desc else "asc") for n, desc in sort)))
+    params.append(("rows", str(limit if limit is not None else SELECT_ROWS)))
+    if offset is not None:
+        params.append(("start", str(offset)))
+    return params, collection, jinja
+
+
 def statement(query, integer_fields=()):
     """(collection expression as Jinja2 text, SQL text) for a PPL query."""
     sql, collection, jinja, _mode, _dropped = to_sql(query, integer_fields)
@@ -552,6 +587,11 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=()):
         sql, collection, jinja, mode, offset_on_group = to_sql(query, integer_fields)
     except PplNeedsStream as sql_refusal:
         try:
+            if "every field" in str(sql_refusal):
+                params, collection, jinja = to_select(query, integer_fields)
+                collection = _collection_text(collection, jinja)
+                path = "/solr/%s/select?%s&fl=*" % (collection, "&".join("%s=%s" % (k, quote_plus(v)) for k, v in params))
+                return path, "Written for Solr's select handler, which returns the stored fields as PPL's selection of every field does."
             expr, collection, jinja, left_out = to_stream(query, integer_fields, numeric_fields, date_fields)
         except PplUntranslatable as exc:
             raise PplUntranslatable("%s; a streaming expression was tried too and refused: %s" % (sql_refusal, exc))

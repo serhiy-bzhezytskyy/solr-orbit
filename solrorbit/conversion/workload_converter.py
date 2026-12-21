@@ -4280,7 +4280,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
                     op["description"] = note
                 for key in ("body", "body-params"):
                     op.pop(key, None)
-                if "/stream?expr=" in sql_path:
+                if "/select?" in sql_path:
+                    issues.append("operation '%s' is a PPL selection of every field written for Solr's select handler" % op_name)
+                elif "/stream?expr=" in sql_path:
                     issues.append("operation '%s' is a PPL query written as a streaming expression over /export, which Solr runs without a module" % op_name)
                 else:
                     # the statement goes to the SQL handler, a module of Solr that has to be enabled

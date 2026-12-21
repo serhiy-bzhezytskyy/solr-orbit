@@ -190,3 +190,32 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
     def test_conditions_in_the_query_syntax(self):
         expr, _, _ = self._expr("source = T | where x >= 3 and (y = 'p q' or y in ('r','s')) and not z = 'w' and u != '' | sort `@timestamp` | head 3 | fields a")
         self.assertIn('q="(x:[3 TO *] AND (y:\\"p q\\" OR y:(\\"r\\" OR \\"s\\")) AND (*:* -z:\\"w\\") AND u:*)"', expr)
+
+
+class TestIsNotNullAndASelectionOfEveryField(unittest.TestCase):
+    def test_isnotnull_is_is_not_null_in_a_statement(self):
+        path, _ = ppl.request("source = T | where isnotnull(url_path) | stats count() as c by a, url_path | head 10")
+        self.assertIn("WHERE+url_path+IS+NOT+NULL", path)
+
+    def test_isnull_is_is_null_in_a_statement(self):
+        path, _ = ppl.request("source = T | where isnull(url_path) | stats count() as c by a | head 10")
+        self.assertIn("url_path+IS+NULL", path)
+
+    def test_a_selection_of_every_field_is_written_for_the_select_handler(self):
+        path, note = ppl.request("source = T | where `@timestamp` >= '2026-09-23 00:00:00' | sort - `@timestamp`, id | head 1000")
+        decoded = urllib.parse.unquote_plus(path)
+        self.assertIn("/select?", path)
+        self.assertIn("q=@timestamp:[2026-09-23T00:00:00Z TO *]", decoded)
+        self.assertIn("sort=@timestamp desc,id asc", decoded)
+        self.assertIn("rows=1000", decoded)
+        self.assertTrue(decoded.endswith("&fl=*"))
+        self.assertIn("select handler", note)
+
+    def test_a_selection_of_every_field_with_an_offset_starts_at_it(self):
+        path, _ = ppl.request("source = T | sort a | head 10 from 20")
+        self.assertIn("rows=10", path)
+        self.assertIn("start=20", path)
+
+    def test_a_selection_of_every_field_without_a_head_has_a_bounded_rows(self):
+        path, _ = ppl.request("source = T | where x = 1")
+        self.assertIn("rows=%d" % ppl.SELECT_ROWS, path)
