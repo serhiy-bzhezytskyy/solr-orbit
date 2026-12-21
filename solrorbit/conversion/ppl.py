@@ -53,8 +53,12 @@ class PplNeedsStream(PplUntranslatable):
     """A PPL query that Solr's SQL handler cannot run but a streaming expression over /export can."""
 
 
+class _NEEDS_LUCENE(str):
+    """A condition that has no form in Solr's SQL, with the reason; its Lucene form is read from the text as written."""
+
+
 _TOKEN = re.compile(r"""\s*(?:(?P<tick>`[^`]*`)|(?P<str>'(?:[^'\\]|\\.)*')|(?P<num>-?\d+(?:\.\d+)?)|(?P<id>[A-Za-z_@][\w.@]*)"""
-                    r"""|(?P<op><=|>=|!=|<>|=|<|>|\(|\)|,|\*|\+|-|/))""")
+                    r"""|(?P<op><=|>=|!=|<>|=|<|>|\(|\)|\[|\]|,|\*|\+|-|/))""")
 _BARE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _RESERVED = {"count", "sum", "min", "max", "avg", "by", "group", "order", "limit", "select", "from", "where", "date", "time", "timestamp"}
 _JINJA = re.compile(r"\{\{.*?\}\}")
@@ -161,6 +165,9 @@ class _Conditions:
     def _null(self, field, is_null):
         return "%s IS %sNULL" % (field, "" if is_null else "NOT ")
 
+    def _query_string(self, fields, text):
+        raise PplNeedsStream("query_string has no form in Solr's SQL: it is a Lucene query")
+
     def _in(self, left, values):
         return "%s IN (%s)" % (left, ", ".join(values))
 
@@ -203,6 +210,27 @@ class _Conditions:
             if self._take() != ("op", ")"):
                 raise PplUntranslatable("an unclosed isnotnull()")
             return self._null(field, negated)
+        if self._peek() == ("id", "query_string") and self._peek(1) == ("op", "("):
+            self._take(), self._take()
+            if self._take() != ("op", "["):
+                raise PplUntranslatable("query_string() takes a list of fields")
+            fields = []
+            while True:
+                kind, value = self._take()
+                if kind != "str":
+                    raise PplUntranslatable("query_string() names its fields as strings")
+                fields.append(normalize_field_name(value[1:-1]))
+                kind, sep = self._take()
+                if sep == "]":
+                    break
+                if sep != ",":
+                    raise PplUntranslatable("cannot read the field list of query_string()")
+            if self._take() != ("op", ","):
+                raise PplUntranslatable("query_string() takes a list of fields and a query")
+            kind, text = self._take()
+            if kind != "str" or self._take() != ("op", ")"):
+                raise PplUntranslatable("query_string() takes a list of fields and a query string")
+            return self._query_string(fields, text[1:-1])
         if self._peek() == ("id", "like") and self._peek(1) == ("op", "("):
             self._take(), self._take()
             field, _ = self._operand()
@@ -291,6 +319,14 @@ class _LuceneConditions(_Conditions):
     def _null(self, field, is_null):
         return "(*:* -%s:*)" % field if is_null else "%s:*" % field
 
+    def _query_string(self, fields, text):
+        # OpenSearch's query_string splits plain words on white space and ORs them; only plain words are read here
+        words = text.split()
+        if not words or any(not re.fullmatch(r"[\w]+", w) for w in words):
+            raise PplUntranslatable("query_string '%s' is not plain words" % text)
+        one = "(" + " OR ".join(words) + ")"
+        return "(" + " OR ".join("%s:%s" % (f, one) for f in fields) + ")"
+
     def _in(self, left, values):
         return "%s:(%s)" % (left, " OR ".join(_quoted(v) if not re.fullmatch(r"-?\d+(\.\d+)?", v) else v for v in values))
 
@@ -339,17 +375,33 @@ def _parse(query, integer_fields):
     if re.search(r"\{%|__J_\d+__", text):
         raise PplUntranslatable("the query holds a Jinja2 condition")
     stages = [s.strip() for s in _split_top(text, "|")]
-    head = re.fullmatch(r"source\s*=\s*(\S+)", stages[0])
+    head = re.fullmatch(r"source\s*=\s*(\S+)(?:\s+(?P<filter>.+))?", stages[0])
     if not head:
         raise PplUntranslatable("the query does not start with 'source = <index>'")
     collection = head.group(1)
     where, where_raw, group, aggs, fields, sort, limit, offset = [], [], [], None, None, [], None, None
     evals = {}
+    if head.group("filter"):
+        # a search after the source, `process.name=kernel` or `log.file.path="/var/log"`: a field equal to a value
+        bare = re.fullmatch(r"(`[^`]+`|[A-Za-z_@][\w.@]*)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s'\"]+)", head.group("filter").strip().replace('\\"', '"'))
+        if not bare:
+            raise PplUntranslatable("the search '%s' after 'source = <index>' is not a field equal to a value" % head.group("filter")[:60])
+        value = bare.group(2)
+        if value[0] in "\"'":
+            value = "'" + value[1:-1] + "'"
+        elif not re.fullmatch(r"-?\d+(\.\d+)?", value):
+            value = "'" + value + "'"
+        condition = "%s = %s" % (bare.group(1), value)
+        where.append(_Conditions(condition).parse())
+        where_raw.append(condition)
     for stage in stages[1:]:
         word, _, rest = stage.partition(" ")
         word, rest = word.lower(), rest.strip()
         if word == "where":
-            where.append(_Conditions(rest).parse())
+            try:
+                where.append(_Conditions(rest).parse())
+            except PplNeedsStream as exc:
+                where.append(_NEEDS_LUCENE(str(exc)))  # the SQL handler refuses it; the select handler and a streaming search read it as Lucene
             where_raw.append(rest)
         elif word == "eval":
             if aggs is not None:
@@ -362,6 +414,11 @@ def _parse(query, integer_fields):
             if aggs is not None:
                 raise PplUntranslatable("a second stats")
             body, by = rest, ""
+            nullable = re.match(r"bucket_nullable\s*=\s*(true|false)\s+", rest, re.I)
+            drop_null_keys = bool(nullable) and nullable.group(1).lower() == "false"
+            if nullable:
+                rest = rest[nullable.end():]
+                body = rest
             parts = re.split(r"\s+by\s+", rest, maxsplit=1, flags=re.I)
             if len(parts) == 2:
                 body, by = parts
@@ -405,6 +462,10 @@ def _parse(query, integer_fields):
                     if not re.fullmatch(r"`[^`]+`|[A-Za-z_@][\w.@]*", g):
                         raise PplUntranslatable("the group key '%s' is an expression" % g)
                     group.append(_column(g))
+                    if drop_null_keys:
+                        # bucket_nullable = false: a document without the key is in no bucket
+                        where.append(_Conditions("isnotnull(%s)" % g).parse())
+                        where_raw.append("isnotnull(%s)" % g)
         elif word == "sort":
             for item in _split_top(rest, ","):
                 m = re.fullmatch(r"\s*([+-]?)\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s*", item)
@@ -433,6 +494,9 @@ def to_sql(query, integer_fields=()):
     Returns (sql, collection) where the collection is a plain name or a Jinja2 expression.
     """
     collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset, evals = _parse(query, integer_fields)
+    for condition in where:
+        if isinstance(condition, _NEEDS_LUCENE):
+            raise PplNeedsStream(str(condition))
     if any(isinstance(g, _Span) for g in group):
         raise PplNeedsStream("a group key span() has no form in Solr's SQL, which has no date truncation")
     if evals:
@@ -695,8 +759,16 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=()):
         sql, collection, jinja, mode, offset_on_group = to_sql(query, integer_fields)
     except PplNeedsStream as sql_refusal:
         try:
-            if "every field" in str(sql_refusal):
-                params, collection, jinja = to_select(query, integer_fields)
+            selected = None
+            try:
+                # a selection of every field is the select handler's: the SQL handler's SELECT * fails on some schemas, and a Lucene
+                # condition such as query_string has no SQL form at all
+                selected = to_select(query, integer_fields)
+            except PplUntranslatable:
+                if "every field" in str(sql_refusal):
+                    raise
+            if selected is not None:
+                params, collection, jinja = selected
                 collection = _collection_text(collection, jinja)
                 path = "/solr/%s/select?%s&fl=*" % (collection, "&".join("%s=%s" % (k, quote_plus(v)) for k, v in params))
                 return path, "Written for Solr's select handler, which returns the stored fields as PPL's selection of every field does."

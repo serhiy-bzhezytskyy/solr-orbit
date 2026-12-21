@@ -247,7 +247,8 @@ def _load_workload_json(workload_path: str) -> dict:
     # Template path: render Jinja2 then parse JSON
     try:
         from solrorbit.workload.loader import render_template_from_file
-        rendered = render_template_from_file(workload_path, template_vars=dict(_template_vars))
+        # the version a `{% if distribution_version ... %}` of the workload reads is the one the conversion compares with
+        rendered = render_template_from_file(workload_path, template_vars={"distribution_version": _OPENSEARCH_VERSION, **_template_vars})
         return json.loads(rendered)
     except Exception as exc:
         raise ValueError(

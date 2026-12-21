@@ -282,3 +282,36 @@ class TestPercentileAndEval(unittest.TestCase):
     def test_an_eval_after_stats_is_refused(self):
         with self.assertRaises(ppl.PplUntranslatable):
             ppl.request("source = T | stats count() as n, sum(x) as s | eval r = round(s * 100.0 / n, 4)")
+
+
+class TestFormsThatOpenedTheBig5Operations(unittest.TestCase):
+    """The forms big5 writes in PPL; each one was run on OpenSearch and on Solr over the same 1330 documents."""
+
+    def test_a_filter_right_after_source_is_a_condition(self):
+        path, _ = ppl.request("source = T process.name=kernel | sort - `@timestamp` | head 5")
+        decoded = urllib.parse.unquote_plus(path)
+        self.assertIn('q=process_name:"kernel"', decoded)
+        self.assertIn("rows=5", decoded)
+
+    def test_a_quoted_filter_after_source_keeps_the_value_whole(self):
+        path, _ = ppl.request('source = T log.file.path="/var/log/messages/solarshark" | head 3')
+        self.assertIn("/var/log/messages/solarshark", urllib.parse.unquote_plus(path))
+
+    def test_bucket_nullable_false_drops_the_empty_key(self):
+        path, _ = ppl.request("source = T | stats bucket_nullable = false count() as c by a | sort - c | head 5")
+        self.assertIn("a+IS+NOT+NULL", path)
+
+    def test_bucket_nullable_false_drops_each_empty_key_of_several(self):
+        path, _ = ppl.request("source = T | stats bucket_nullable = false count() as c by a, b | sort - c | head 5")
+        self.assertIn("a+IS+NOT+NULL", path)
+        self.assertIn("b+IS+NOT+NULL", path)
+
+    def test_a_query_string_over_fields_is_a_query_of_words(self):
+        path, _ = ppl.request("source = T | where query_string(['message'], 'monitor status') | head 10")
+        decoded = urllib.parse.unquote_plus(path)
+        self.assertIn("/select?", path)
+        self.assertIn("message:(monitor OR status)", decoded)
+
+    def test_a_query_string_with_operators_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | where query_string(['message'], 'a AND (b OR c)') | head 10")
