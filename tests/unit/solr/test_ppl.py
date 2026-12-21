@@ -315,3 +315,32 @@ class TestFormsThatOpenedTheBig5Operations(unittest.TestCase):
     def test_a_query_string_with_operators_is_refused(self):
         with self.assertRaises(ppl.PplUntranslatable):
             ppl.request("source = T | where query_string(['message'], 'a AND (b OR c)') | head 10")
+
+
+class TestCaseLabelsAsAGroupKey(unittest.TestCase):
+    QUERY = ("source = T | eval b = case(`metrics.size` < 100, 'r1', `metrics.size` >= 100 and `metrics.size` < 1000, 'r2', "
+             "`metrics.size` >= 1000, 'r3') | stats count() by b")
+
+    def _expr(self, query=None):
+        path, note = ppl.request(query or self.QUERY, {"metrics.size"}, {"metrics.size"}, set())
+        return urllib.parse.unquote_plus(path), note
+
+    def test_a_case_is_nested_ifs_with_double_quoted_labels(self):
+        expr, _ = self._expr()
+        self.assertIn('if(lt(metrics_size,100),"r1",if(and(gteq(metrics_size,100),lt(metrics_size,1000)),"r2",'
+                      'if(gteq(metrics_size,1000),"r3","null"))) as b', expr)
+        self.assertNotIn("'r1'", expr)
+
+    def test_the_label_is_the_group_key_and_the_field_is_fetched_and_required(self):
+        expr, _ = self._expr()
+        self.assertIn('over="b"', expr)
+        self.assertIn('fl="metrics_size"', expr)
+        self.assertIn('q="metrics_size:*"', expr)
+
+    def test_a_case_that_is_not_a_comparison_with_a_number_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | eval b = case(a < b, 'x') | stats count() by b", set(), set(), set())
+
+    def test_an_aggregate_of_a_case_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | eval b = case(a < 1, 'x') | stats sum(b) as s by c", set(), set(), set())

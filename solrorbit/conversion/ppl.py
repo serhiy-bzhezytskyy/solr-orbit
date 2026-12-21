@@ -408,7 +408,12 @@ def _parse(query, integer_fields):
                 raise PplUntranslatable("an eval after stats has no form here")
             m = re.fullmatch(r"(\w+)\s*=\s*if\(\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", rest, re.S)
             if not m:
-                raise PplUntranslatable("the PPL command 'eval %s' has no form here: only name = if(field <op> number, number, number)" % rest[:60])
+                case = _parse_case(rest)
+                if case is None:
+                    raise PplUntranslatable("the PPL command 'eval %s' has no form here: only name = if(field <op> number, number, number) or "
+                                            "name = case(field <op> number [and ...], 'label', ...)" % rest[:60])
+                evals[case[0]] = case[1]
+                continue
             evals[m.group(1)] = (normalize_field_name(_plain_name(m.group(2))), m.group(3), m.group(4), m.group(5), m.group(6))
         elif word == "stats":
             if aggs is not None:
@@ -576,10 +581,59 @@ def _fl(names):
     return ",".join([n for n in names if n not in odd] + odd)
 
 
+class _Case:
+    """``eval name = case(cond, 'label', ...)``: each condition is ``field <op> number`` joined by ``and``; a document that meets none has no label."""
+
+    def __init__(self, arms):
+        self.arms = arms  # [([(field, op, number), ...], label), ...]
+
+    @property
+    def fields(self):
+        return list(dict.fromkeys(f for conds, _ in self.arms for f, _, _ in conds))
+
+
+_CASE_TERM = re.compile(r"(`[^`]+`|[A-Za-z_@][\w.@]*)\s*(>=|<=|>|<|=)\s*(-?\d+(?:\.\d+)?)")
+
+
+def _parse_case(rest):
+    """(name, _Case) of ``name = case(...)``, or None if it is not one this reads."""
+    m = re.fullmatch(r"(\w+)\s*=\s*case\((.*)\)", rest.strip(), re.S | re.I)
+    if not m:
+        return None
+    body, arms, pos = m.group(2), [], 0
+    arm = re.compile(r"\s*(.+?)\s*,\s*'([^']*)'\s*(?:,|$)", re.S)
+    while pos < len(body):
+        a = arm.match(body, pos)
+        if not a:
+            return None
+        terms = []
+        for part in re.split(r"\s+and\s+", a.group(1), flags=re.I):
+            term = _CASE_TERM.fullmatch(part.strip())
+            if not term:
+                return None
+            terms.append((normalize_field_name(_plain_name(term.group(1))), term.group(2), term.group(3)))
+        arms.append((terms, a.group(2)))
+        pos = a.end()
+    return (m.group(1), _Case(arms)) if arms else None
+
+
 _EVAL_FUNCTIONS = {">=": "gteq", ">": "gt", "<=": "lteq", "<": "lt", "=": "eq"}
 
 
+def _case_expression(name, case):
+    """Nested ``if`` of a streaming ``select``: the first arm whose conditions hold gives the label (a label is a double-quoted string:
+    a single-quoted one is read as a field name, which no document has)."""
+    out = '"null"'
+    for conds, label in reversed(case.arms):
+        tests = ["%s(%s,%s)" % (_EVAL_FUNCTIONS[op], field, number) for field, op, number in conds]
+        test = tests[0] if len(tests) == 1 else "and(%s)" % ",".join(tests)
+        out = 'if(%s,"%s",%s)' % (test, label.replace("\\", "\\\\").replace('"', '\\"'), out)
+    return "%s as %s" % (out, name)
+
+
 def _eval_expression(name, spec):
+    if isinstance(spec, _Case):
+        return _case_expression(name, spec)
     field, op, number, yes, no = spec
     if op == "!=":
         return "if(eq(%s,%s),%s,%s) as %s" % (field, number, no, yes, name)
@@ -642,11 +696,17 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     q = " AND ".join(_LuceneConditions(w).parse() for w in where_raw) or "*:*"
     spans = {g.name: g for g in group if isinstance(g, _Span)}
     keys = [g.name if isinstance(g, _Span) else normalize_field_name(_plain_name(g)) for g in group]
+    case_keys = [k for k in keys if isinstance(evals.get(k), _Case)]
+    case_fields = list(dict.fromkeys(f for k in case_keys for f in evals[k].fields))
     sort_names = [(normalize_field_name(_plain_name(n)), desc) for n, desc in sort]
     n = limit if limit is not None else 100000
     if spans:
         # epoch() fails on a document without the field, so the query keeps the documents that have it
         q = "(%s) AND %s" % (q, " AND ".join("%s:*" % s.field for s in spans.values())) if q != "*:*" else " AND ".join("%s:*" % s.field for s in spans.values())
+    if case_fields:
+        # the labels are computed from the fields, which a document without them cannot give: the query keeps the documents that have them
+        has = " AND ".join("%s:*" % f for f in case_fields)
+        q = "(%s) AND %s" % (q, has) if q != "*:*" else has
     if aggs is None:
         if not fields:
             raise PplUntranslatable("a selection of every field has no stable form: name the fields")
@@ -665,6 +725,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
             raise PplUntranslatable("the aggregate %s has no streaming metric here" % expr)
         arg = "*" if m.group(2) == "*" else normalize_field_name(_plain_name(m.group(2)))
         if arg in evals:
+            if isinstance(evals[arg], _Case):
+                raise PplUntranslatable("an aggregate of a case() has no streaming form here")
             if m.group(1) not in ("SUM", "MIN", "MAX"):
                 raise PplUntranslatable("%s of an eval has no streaming form here" % m.group(1).lower())
             used_evals[arg] = evals[arg]
@@ -696,15 +758,16 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     if sort and not order_parts:
         raise PplUntranslatable("the sort is on numeric group keys only, which a streaming sort cannot take")
     order = ",".join(order_parts)
-    real = [k for k in keys if k not in spans]
-    first = real[0] if real else next(iter(spans.values())).field
+    real = [k for k in keys if k not in spans and k not in case_keys]
+    first = real[0] if real else next(iter(spans.values())).field if spans else case_fields[0]
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
-        _quoted(q), _quoted(_fl(real + [s.field for s in spans.values()] + metric_fields + [v[0] for v in used_evals.values()])),
+        _quoted(q), _quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [v[0] for v in used_evals.values()])),
         _quoted("%s asc" % first))
-    if epochs or spans or used_evals:
+    if epochs or spans or used_evals or case_keys:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
                                                          + [_eval_expression(n, v) for n, v in used_evals.items()]
+                                                         + [_eval_expression(k, evals[k]) for k in case_keys]
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
     rolled = "hashRollup(%s, over=%s, %s)" % (search, _quoted(",".join(keys)), ", ".join(metrics))
