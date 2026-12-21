@@ -374,7 +374,7 @@ _SOLR_TERMS = (
 # PPL is OpenSearch's language: what Solr runs is a statement of its SQL handler (or a streaming expression, or a select request), as the
 # operations are named; the procedures that run them are named by the same word
 _SOLR_TEST_PROCEDURES = {"significant-text": "relatedness", "ppl": "sql", "ppl-test": "sql-test",
-                         "ppl-calcite-disabled": "sql-calcite-disabled", "datafusion-ppl": "datafusion-sql"}
+                         "datafusion-ppl": "datafusion-sql"}
 _renamed_operations = {}
 # Operations written as a statement of Solr's SQL handler (a PPL query translated); a procedure that runs one needs the module sql
 _sql_operations = set()
@@ -422,6 +422,9 @@ _EXCLUDED_PROCEDURES = {
     ("geonames", "polling-ingest-index-only"):
         "it measures OpenSearch pulling documents from a Kafka topic into an index (ingestion_source); Solr has no such ingestion, "
         "its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests",
+    ("big5", "ppl-calcite-disabled"):
+        "it runs the PPL operations without the histograms, for OpenSearch 3.2.0 with its Calcite engine switched off; the SQL handler of "
+        "Solr is built on Calcite and has no setting to switch it off, so the procedure that runs every operation is the only one",
     ("neural_search", "sparse-search"): _NEURAL_SP,
     ("neural_search", "sparse-search-create-resources-and-index-document"): _NEURAL_SP,
     ("neural_search", "multimodal-search"): _NEURAL_MM,
@@ -1876,6 +1879,9 @@ def _mark_sql_procedures(output_dir, issues):
                 block = text[a:b]
                 if not (_operation_names_of(block, root) & _sql_operations):
                     continue
+                named = re.search(r'"name"\s*:\s*"([^"]+)"', block)
+                if named and (_source_name[0], named.group(1)) in _EXCLUDED_PROCEDURES:
+                    continue  # it is removed with its reason; a note that it needs the module would be about nothing
                 new = re.sub(r'("default"\s*:\s*)true', r"\1false", block, count=1)
                 if _SQL_MODULE_NOTE not in new:
                     if re.search(r'"description"\s*:\s*"', new):

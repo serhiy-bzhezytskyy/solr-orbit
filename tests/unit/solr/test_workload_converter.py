@@ -7003,3 +7003,29 @@ class TestPplFilesAndFoldersAreNamedSql(unittest.TestCase):
             text = f.read()
         self.assertIn('"name": "sql"', text)
         self.assertIn('parts="sql/sql-schedule.json"', text)
+
+
+class TestProcedureLeftOutForCalcite(unittest.TestCase):
+    def test_big5_has_no_calcite_disabled_procedure_and_says_why(self):
+        src, dst = os.path.join(tempfile.mkdtemp(), "big5"), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        files = {"workload.json": '{"version": 2, "description": "t", "indices": [{"name": "c"}], '
+                                  '"operations": [{{ benchmark.collect(parts="operations/*.json") }}], '
+                                  '"test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+                 "operations/o.json": '{"name": "ppl-count", "operation-type": "raw-request", "path": "/_plugins/_ppl", '
+                                      '"method": "POST", "body": {"query": "source = c | stats count()"}}',
+                 "test_procedures/p.json": '{"name": "ppl", "default": true, "schedule": [{"operation": "ppl-count"}]},\n'
+                                           '{"name": "ppl-calcite-disabled", "schedule": [{"operation": "ppl-count"}]}'}
+        for name, text in files.items():
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "p.json"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("calcite", text)
+        self.assertIn('"name": "sql"', text)
+        with open(os.path.join(dst, "CONVERTED.md"), encoding="utf-8") as f:
+            marker = f.read()
+        self.assertIn("removed procedure 'ppl-calcite-disabled'", marker)
+        self.assertNotIn("procedure 'ppl-calcite-disabled' runs statements", marker)
