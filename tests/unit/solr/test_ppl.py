@@ -81,6 +81,13 @@ class TestStatementsTheHandlerNeedsSpecially(unittest.TestCase):
         path, _ = ppl.request("source = T | stats count() as p by URL | sort - p, URL | head 10")
         self.assertTrue(path.endswith("&aggregationMode=map_reduce"))
 
+    def test_a_map_reduce_grouping_without_head_has_a_limit_since_the_handler_returns_100_rows_without_one(self):
+        path, _ = ppl.request("source = T | stats count() as count by a, b, c | sort - count")
+        self.assertIn("aggregationMode=map_reduce", path)
+        self.assertIn("LIMIT+100000", path)
+        path, _ = ppl.request("source = T | stats count() by a | sort - c")
+        self.assertNotIn("LIMIT", path)
+
     def test_a_group_key_of_an_integer_type_keeps_the_facet_mode(self):
         path, _ = ppl.request("source = T | stats count() by SearchEngineID, SearchPhrase | head 10", {"SearchEngineID"})
         self.assertNotIn("aggregationMode", path)

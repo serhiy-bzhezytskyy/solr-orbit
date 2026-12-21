@@ -26,7 +26,7 @@ Conventions that Solr's SQL needs and PPL does not have:
 * an empty string is not indexed, so ``field != ''`` is ``field IS NOT NULL``;
 * an unaliased ``count()`` of a grouping is aliased ``c``, since the handler sorts by a named column;
 * ``AVG`` of a column of an integer type is cast to ``DOUBLE``, otherwise the handler returns the integer part;
-* a selection without ``head`` is limited to 100000 rows, as the handler needs a limit; a grouping without ``head`` has none, since PPL returns every group;
+* a selection without ``head`` is limited to 100000 rows, as the handler needs a limit; a grouping without ``head`` has none in the default mode, since PPL returns every group, and 100000 in ``map_reduce``, which would otherwise return 100 groups;
 * ``head N from M`` is ``OFFSET M FETCH NEXT N ROWS ONLY``;
 * a grouping by two fields or more, or sorted by a count and a field, runs with ``aggregationMode=map_reduce``: in the default ``facet`` mode the
   handler silently drops the documents that lack one of the fields, and refuses a sort on a count and a field. ``map_reduce`` fails on a
@@ -336,6 +336,9 @@ def to_sql(query, integer_fields=()):
     # a sort on several keys is refused in facet mode, so there it is map_reduce
 
     mode = "map_reduce" if group and (len(sort) > 1 or (len(group) > 1 and not any(k in integer_fields for k in keys))) else None
+    if mode and limit is None and offset is None:
+        # map_reduce returns 100 rows of a grouping that has no LIMIT, silently: 9,306 groups came back as 100
+        sql += " LIMIT 100000"
     return sql, collection, jinja, mode, offset is not None and bool(group)
 
 
