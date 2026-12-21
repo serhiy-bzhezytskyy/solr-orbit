@@ -1805,6 +1805,12 @@ def _convert_task_items(ops_list: list, tokens: list, issues: list, skipped: lis
             item["name"] = _commit_task_name(item["name"])
 
 
+def _holds_opensearch_search(text):
+    """Whether *text* (an operations file) defines a search whose body has a ``query`` that is an object, as OpenSearch's DSL writes it."""
+    return (re.search(r'"operation-type"\s*:\s*"(?:search|paginated-search|scroll-search)"', text) is not None
+            and re.search(r'"body"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?"query"\s*:\s*\{', text, re.DOTALL) is not None)
+
+
 def _process_collected_files(source_dir: str, output_dir: str, issues: list, skipped: list):
     """
     Process JSON fragment files referenced via benchmark.collect() in workload.json.
@@ -1850,6 +1856,11 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                 issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}); copied verbatim")
                 converted_ops = _convert_operations_text(raw, issues, skipped)
                 merges_converted = _setup_text(converted_ops) if subdir == "test_procedures" else converted_ops
+                if subdir == "operations" and _holds_opensearch_search(merges_converted):
+                    # a search body in OpenSearch's DSL under a Solr workload answers 400 when it runs: stop, and say how to get it converted
+                    raise ValueError(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}) and it holds a search whose body is "
+                                     f"OpenSearch DSL, which a verbatim copy would ship untranslated; give the conversion the workload "
+                                     f"parameters that decide its Jinja2 conditions (--workload-params)")
                 if merges_converted == raw:
                     shutil.copy2(src_path, dst_path)
                 else:

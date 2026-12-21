@@ -1798,8 +1798,10 @@ class TestWorkloadDrivenByParameters(unittest.TestCase):
         self.assertTrue(any("index_knn" in issue and "left out" in issue for issue in result["issues"]))
 
     def test_without_parameters_nothing_is_decided_for_the_workload(self):
-        dst, _ = self._convert(None)
-        self.assertFalse(os.path.isdir(os.path.join(dst, "configsets", "docs")))
+        # the search of this file is in OpenSearch DSL and its Jinja2 conditions are undecided: the conversion stops and names the remedy
+        with self.assertRaises(ValueError) as caught:
+            self._convert(None)
+        self.assertIn("--workload-params", str(caught.exception))
 
 
 class TestUnmappedDocumentFields(unittest.TestCase):
@@ -6803,3 +6805,33 @@ class TestPainlessScripts(unittest.TestCase):
         _, op = self._convert({"script_score": {"query": {"match_all": {}}, "script": {"source": "Math.random()"}}}, "random")
         self.assertNotIn("custom_func", op["body"]["query"])
 
+
+
+class TestUnparseableOperationsFile(unittest.TestCase):
+    SEARCH = """{
+  "name": "s",
+  "operation-type": "search",
+  "index": "{{ index_name }}",
+  {%% if x is defined %%}"size": 1,{%% endif %%}
+  "body": {"query": %s}
+}"""
+
+    def _run(self, query):
+        import tempfile
+        from solrorbit.conversion.workload_converter import _process_collected_files
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(src, "operations"))
+            with open(os.path.join(src, "operations", "o.json"), "w", encoding="utf-8") as f:
+                f.write(self.SEARCH % query)
+            issues = []
+            _process_collected_files(src, out, issues, [])
+            return issues
+
+    def test_an_opensearch_search_that_cannot_be_parsed_stops_the_conversion(self):
+        with self.assertRaises(ValueError) as caught:
+            self._run('{"match": {"text": "a b"}}')
+        self.assertIn("--workload-params", str(caught.exception))
+
+    def test_a_file_without_such_a_search_is_still_copied(self):
+        issues = self._run('"text:a"')
+        self.assertTrue(any("copied verbatim" in i for i in issues))
