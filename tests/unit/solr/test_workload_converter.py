@@ -6891,9 +6891,9 @@ class TestProceduresThatRunSqlNeedTheModule(unittest.TestCase):
 
     def test_the_procedure_with_a_statement_is_not_the_default_and_says_what_it_needs(self):
         text, result = self._convert()
-        ppl_block = text[text.index('"name": "ppl"'):text.index('"name": "dsl"')]
-        self.assertIn("module sql", ppl_block)
-        self.assertIn('"default": false', ppl_block)
+        sql_block = text[text.index('"name": "sql"'):text.index('"name": "dsl"')]
+        self.assertIn("module sql", sql_block)
+        self.assertIn('"default": false', sql_block)
         self.assertTrue(any("needs the module sql" in i for i in result["issues"]), result["issues"])
 
     def test_a_procedure_without_one_becomes_the_default(self):
@@ -6974,3 +6974,32 @@ class TestPplOperationsAreNamedAfterTheSolrHandler(unittest.TestCase):
             self.assertIn('"operation": "%s"' % name, procedures)
         self.assertNotIn("ppl-", operations)
         self.assertNotIn("ppl-", procedures)
+
+
+class TestPplFilesAndFoldersAreNamedSql(unittest.TestCase):
+    def _convert(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        for sub in ("operations", "test_procedures/ppl"):
+            os.makedirs(os.path.join(src, sub))
+        files = {"workload.json": '{"version": 2, "description": "t", "indices": [{"name": "c"}], '
+                                  '"operations": [{{ benchmark.collect(parts="operations/*.json") }}], '
+                                  '"test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+                 "operations/ppl.json": '{"name": "ppl-count", "operation-type": "raw-request", "path": "/_plugins/_ppl", '
+                                        '"method": "POST", "body": {"query": "source = c | stats count()"}}',
+                 "test_procedures/ppl/ppl-schedule.json": '{"operation": "ppl-count"}',
+                 "test_procedures/p.json": '{"name": "ppl", "default": true, "schedule": [{{ benchmark.collect(parts="ppl/ppl-schedule.json") }}]}'}
+        for name, text in files.items():
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        return dst
+
+    def test_the_files_the_folder_the_procedure_and_the_path_that_names_them(self):
+        dst = self._convert()
+        self.assertTrue(os.path.isfile(os.path.join(dst, "operations", "sql.json")))
+        self.assertTrue(os.path.isfile(os.path.join(dst, "test_procedures", "sql", "sql-schedule.json")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "test_procedures", "ppl")))
+        with open(os.path.join(dst, "test_procedures", "p.json"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('"name": "sql"', text)
+        self.assertIn('parts="sql/sql-schedule.json"', text)

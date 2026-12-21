@@ -371,7 +371,10 @@ _SOLR_TERMS = (
 )
 
 # The test procedure that runs the significant_text operations is named after the aggregation too.
-_SOLR_TEST_PROCEDURES = {"significant-text": "relatedness"}
+# PPL is OpenSearch's language: what Solr runs is a statement of its SQL handler (or a streaming expression, or a select request), as the
+# operations are named; the procedures that run them are named by the same word
+_SOLR_TEST_PROCEDURES = {"significant-text": "relatedness", "ppl": "sql", "ppl-test": "sql-test",
+                         "ppl-calcite-disabled": "sql-calcite-disabled", "datafusion-ppl": "datafusion-sql"}
 _renamed_operations = {}
 # Operations written as a statement of Solr's SQL handler (a PPL query translated); a procedure that runs one needs the module sql
 _sql_operations = set()
@@ -1128,6 +1131,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _drop_left_out_branches(output_dir, issues)
     _remove_empty_operation_files(output_dir)
     _rename_test_procedures(output_dir, _SOLR_TEST_PROCEDURES)
+    _rename_ppl_parts(output_dir)
 
     # --- Register the expression functions the operations call ---
     _add_expressions_to_configset(output_dir)
@@ -2151,6 +2155,46 @@ def _rename_test_procedures(output_dir: str, renames: dict):
             if new_text != text:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(new_text)
+
+
+def _rename_ppl_parts(output_dir: str):
+    """Name the files and the folder of the PPL operations after what Solr runs: ``operations/ppl.json`` and ``test_procedures/ppl/``
+    become ``sql``, a file ``ppl-*`` becomes ``sql-*``, and every string that names them follows. A file or folder is left as it is when
+    the new name is taken."""
+    renamed = {}  # old path relative to the output -> new
+    for section in ("operations", "test_procedures"):
+        base = os.path.join(output_dir, section)
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base, topdown=False):
+            for entry in files:
+                new = re.sub(r"^ppl(?=[.-])", "sql", entry)
+                if new != entry and not os.path.exists(os.path.join(root, new)):
+                    os.replace(os.path.join(root, entry), os.path.join(root, new))
+                    renamed[os.path.relpath(os.path.join(root, entry), base)] = os.path.relpath(os.path.join(root, new), base)
+            for entry in dirs:
+                if entry == "ppl" and not os.path.exists(os.path.join(root, "sql")):
+                    os.replace(os.path.join(root, entry), os.path.join(root, "sql"))
+                    old_dir = os.path.relpath(os.path.join(root, entry), base) + "/"
+                    new_dir = os.path.relpath(os.path.join(root, "sql"), base) + "/"
+                    for key, value in renamed.items():  # the files renamed inside it are in it under its new name now
+                        if value.startswith(old_dir):
+                            renamed[key] = new_dir + value[len(old_dir):]
+                    renamed[old_dir] = new_dir
+    if not renamed:
+        return
+    # a path in a collect(), the longest first so that a folder does not rename the file inside it before the file is
+    pattern = re.compile(r'(?<=["\'])(' + "|".join(re.escape(old) for old in sorted(renamed, key=len, reverse=True)) + ")")
+    for root, _dirs, files in os.walk(output_dir):
+        for entry in files:
+            if entry.endswith((".json", ".md")):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                replaced = pattern.sub(lambda m: renamed[m.group(1)], text)
+                if replaced != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(replaced)
 
 
 def _rename_operation_references(output_dir: str, renames: dict):
