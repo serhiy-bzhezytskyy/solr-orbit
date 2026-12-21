@@ -7029,3 +7029,26 @@ class TestProcedureLeftOutForCalcite(unittest.TestCase):
             marker = f.read()
         self.assertIn("removed procedure 'ppl-calcite-disabled'", marker)
         self.assertNotIn("procedure 'ppl-calcite-disabled' runs statements", marker)
+
+
+class TestPplProcedureDescriptionsInSolrWords(unittest.TestCase):
+    def test_the_description_does_not_ask_for_the_opensearch_plugin(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        files = {"workload.json": '{"version": 2, "description": "t", "indices": [{"name": "c"}], '
+                                  '"operations": [{{ benchmark.collect(parts="operations/*.json") }}], '
+                                  '"test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+                 "operations/o.json": '{"name": "ppl-count", "operation-type": "raw-request", "path": "/_plugins/_ppl", '
+                                      '"method": "POST", "body": {"query": "source = c | stats count()"}}',
+                 "test_procedures/p.json": '{"name": "ppl", "description": "Indexes it and runs PPL (Piped Processing Language) queries. '
+                                           'Requires the SQL plugin to be installed.", "default": true, "schedule": [{"operation": "ppl-count"}]}'}
+        for name, text in files.items():
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "p.json"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("SQL plugin", text)
+        self.assertNotIn("Piped Processing", text)
+        self.assertIn("written as Solr requests", text)

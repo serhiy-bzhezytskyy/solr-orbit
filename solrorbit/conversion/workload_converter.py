@@ -2163,6 +2163,14 @@ def _rename_test_procedures(output_dir: str, renames: dict):
                     f.write(new_text)
 
 
+# What the procedures of the PPL operations say about themselves in OpenSearch's words, and what Solr's are
+_PPL_DESCRIPTION_WORDS = (
+    ("runs PPL (Piped Processing Language) queries", "runs the PPL queries of the original, written as Solr requests (SQL handler, streaming expressions, select handler)"),
+    (" Requires the SQL plugin to be installed.", ""),
+    ("runs a single PPL query to test SQL plugin availability", "runs a single query to test that the module sql is available"),
+)
+
+
 def _rename_ppl_parts(output_dir: str):
     """Name the files and the folder of the PPL operations after what Solr runs: ``operations/ppl.json`` and ``test_procedures/ppl/``
     become ``sql``, a file ``ppl-*`` becomes ``sql-*``, and every string that names them follows. A file or folder is left as it is when
@@ -2187,6 +2195,18 @@ def _rename_ppl_parts(output_dir: str):
                         if value.startswith(old_dir):
                             renamed[key] = new_dir + value[len(old_dir):]
                     renamed[old_dir] = new_dir
+    for root, _dirs, files in os.walk(os.path.join(output_dir, "test_procedures")):
+        for entry in files:
+            if entry.endswith(".json"):
+                path = os.path.join(root, entry)
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                replaced = text
+                for old_words, new_words in _PPL_DESCRIPTION_WORDS:
+                    replaced = replaced.replace(old_words, new_words)
+                if replaced != text:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(replaced)
     if not renamed:
         return
     # a path in a collect(), the longest first so that a folder does not rename the file inside it before the file is
