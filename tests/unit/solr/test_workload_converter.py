@@ -6901,3 +6901,40 @@ class TestProceduresThatRunSqlNeedTheModule(unittest.TestCase):
         dsl_block = text[text.index('"name": "dsl"'):]
         self.assertIn('"default": true', dsl_block)
         self.assertNotIn("module sql", dsl_block)
+
+
+class TestValueChanges(unittest.TestCase):
+    """The operations of big5 whose original values match no document are written with values that do."""
+
+    def setUp(self):
+        self.saved = list(convert_module._source_name)
+        convert_module._source_name[0] = "big5"
+
+    def tearDown(self):
+        convert_module._source_name[:] = self.saved
+
+    def test_a_dsl_range_takes_the_measured_values(self):
+        op = {"name": "range-numeric", "operation-type": "search",
+              "body": {"query": {"range": {"metrics.size": {"gte": 20, "lte": 200}}}}}
+        convert_module._apply_value_changes(op, [])
+        self.assertEqual({"gte": 2000, "lte": 2200}, op["body"]["query"]["range"]["metrics.size"])
+
+    def test_a_ppl_query_takes_them_where_it_is_read(self):
+        query = "source = big5 | where `metrics.size` >= 20 and `metrics.size` <= 200 | head 10"
+        self.assertEqual("source = big5 | where `metrics.size` >= 2000 and `metrics.size` <= 2200 | head 10",
+                         convert_module._with_value_changes("ppl-range-numeric", query, []))
+
+    def test_an_operation_read_again_is_not_reported(self):
+        issues = []
+        once = convert_module._with_value_changes("sort_numeric_asc_with_match", "log solarshark", issues)
+        self.assertEqual("log quartzheron", convert_module._with_value_changes("sort_numeric_asc_with_match", once, issues))
+        self.assertEqual([], issues)
+
+    def test_a_value_that_is_not_there_is_reported(self):
+        issues = []
+        convert_module._with_value_changes("sort_numeric_asc_with_match", "nothing here", issues)
+        self.assertEqual(1, len(issues))
+
+    def test_another_workload_is_left_alone(self):
+        convert_module._source_name[0] = "http_logs"
+        self.assertEqual("solarshark", convert_module._with_value_changes("sort_numeric_asc_with_match", "solarshark", []))

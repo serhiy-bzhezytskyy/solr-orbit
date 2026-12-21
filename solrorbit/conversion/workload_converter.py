@@ -4267,6 +4267,58 @@ def _is_raw_search(op):
     return op.get("operation-type") == "raw-request" and path == "/_search" and isinstance(op.get("body"), dict)
 
 
+# Values of a workload's operations that the original corpus answers with nothing: the query matches no document there, so a run
+# against it times an empty answer and a comparison of the two engines compares nothing with nothing. The shape of the query is kept
+# (the same clauses and the same width of range); only the values change, to ones that hit data. Keyed by the workload, then the
+# name of the operation in the source; each pair is replaced in the operation as JSON text and must be found, or the conversion
+# says so. big5/VALUES.md of the workloads repository lists the same nine and how they were measured (metrics.size runs from 1000
+# to 9999; each aws.cloudwatch.log_stream holds 4,000 to 16,000 documents; meta.file is in no document).
+_VALUE_CHANGES = {"big5": {
+    "range-numeric": [('"gte": 20, "lte": 200', '"gte": 2000, "lte": 2200')],
+    "range_field_conjunction_big_range_big_term_query": [('"gte": 1, "lte": 100', '"gte": 1000, "lte": 5000')],
+    "range_field_disjunction_big_range_small_term_query": [('"gte": 1, "lte": 100', '"gte": 1000, "lte": 5000'),
+                                                           ("indigodagger", "abaloneape")],
+    "range_field_conjunction_small_range_small_term_query": [('"gte": 10, "lte": 20', '"gte": 2000, "lte": 2010'),
+                                                             ("indigodagger", "abaloneape")],
+    "range_field_conjunction_small_range_big_term_query": [('"gte": 20, "lte": 30', '"gte": 2000, "lte": 2010')],
+    "sort_numeric_desc_with_match": [("solarshark", "quartzheron")],
+    "sort_numeric_asc_with_match": [("solarshark", "quartzheron")],
+    "sort_keyword_can_match_shortcut": [('"meta.file"', '"aws.cloudwatch.log_stream"')],
+    "sort_keyword_no_can_match_shortcut": [('"meta.file"', '"aws.cloudwatch.log_stream"')],
+    "ppl-range-numeric": [(">= 20 and `metrics.size` <= 200", ">= 2000 and `metrics.size` <= 2200")],
+    "ppl-range-field-conjunction-big-range-big-term-query": [(">= 1 and `metrics.size` <= 100", ">= 1000 and `metrics.size` <= 5000")],
+    "ppl-range-field-disjunction-big-range-small-term-query": [(">= 1 and `metrics.size` <= 100", ">= 1000 and `metrics.size` <= 5000"),
+                                                               ("indigodagger", "abaloneape")],
+    "ppl-range-field-conjunction-small-range-small-term-query": [(">= 10 and `metrics.size` <= 20", ">= 2000 and `metrics.size` <= 2010"),
+                                                                 ("indigodagger", "abaloneape")],
+    "ppl-range-field-conjunction-small-range-big-term-query": [(">= 20 and `metrics.size` <= 30", ">= 2000 and `metrics.size` <= 2010")],
+    "ppl-sort-numeric-desc-with-match": [("solarshark", "quartzheron")],
+    "ppl-sort-numeric-asc-with-match": [("solarshark", "quartzheron")],
+    "ppl-sort-keyword-can-match-shortcut": [("`meta.file`", "`aws.cloudwatch.log_stream`")],
+    "ppl-sort-keyword-no-can-match-shortcut": [("`meta.file`", "`aws.cloudwatch.log_stream`")]}}
+
+
+def _with_value_changes(name, text, issues):
+    """The text of the operation ``name`` with the workload's measured values put in; unchanged if the workload has none for it."""
+    for old, new in _VALUE_CHANGES.get(_source_name[0], {}).get(name, ()):
+        if new in text:
+            continue  # an operation is read again where a task uses it
+        if old not in text:
+            issues.append(f"operation '{name}': the value '{old}', replaced by '{new}', is not in it")
+            return text
+        text = text.replace(old, new)
+    return text
+
+
+def _apply_value_changes(op, issues):
+    """Put the measured values into a search operation whose original values match nothing; the operation is changed in place.
+
+    A PPL operation holds its query as a template string, so its values are put in where its query is read."""
+    if op.get("name") in _VALUE_CHANGES.get(_source_name[0], {}) and "path" not in op:
+        changed = json.loads(_with_value_changes(op["name"], json.dumps(op), issues))
+        op.clear()
+        op.update(changed)
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -4277,6 +4329,7 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         op["operation-type"] = "search"
         op.pop("path")
         op.pop("method", None)
+    _apply_value_changes(op, issues)
     op_type = op.get("operation-type") or op.get("type", "")
     op_name = op.get("name", op_type)
     if "name" in op:
@@ -4308,6 +4361,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         held = re.fullmatch(r"__J_(\d+)__", query) if isinstance(query, str) else None
         if held and int(held.group(1)) < len(_jinja_tokens):
             query = _jinja_tokens[int(held.group(1))][0]  # a string with a template expression in it is held whole
+        if isinstance(query, str):
+            query = _with_value_changes(op_name, query, issues)
         reason = _PPL_REASON
         if isinstance(query, str):
             integers = {name for (_, name), kind in _field_types.items() if kind == "pint"}
