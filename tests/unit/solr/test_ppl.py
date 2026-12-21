@@ -64,7 +64,7 @@ class TestPplToSql(unittest.TestCase):
     def test_what_has_no_form_is_refused_with_the_reason(self):
         for query, word in (("source = T | eval k = 1 | stats count() by k", "eval"),
                             ("source = T | stats avg(length(URL)) by CounterID", "avg(length(URL))"),
-                            ("source = T | stats count() by span(EventTime, 1m)", "expression"),
+                            ("source = T | stats count() by span(EventTime, 1M)", "fixed width"),
                             ("source = T | join a b", "join")):
             with self.assertRaises(ppl.PplUntranslatable) as caught:
                 sql(query)
@@ -219,3 +219,31 @@ class TestIsNotNullAndASelectionOfEveryField(unittest.TestCase):
     def test_a_selection_of_every_field_without_a_head_has_a_bounded_rows(self):
         path, _ = ppl.request("source = T | where x = 1")
         self.assertIn("rows=%d" % ppl.SELECT_ROWS, path)
+
+
+class TestSpan(unittest.TestCase):
+    def _expr(self, query):
+        path, note = ppl.request(query, {"code"}, {"code", "@timestamp"}, {"@timestamp"})
+        self.assertIn("/stream?expr=", path)
+        return urllib.parse.unquote_plus(path.split("expr=", 1)[1]), note
+
+    def test_a_span_is_the_start_of_the_bucket_in_milliseconds(self):
+        expr, _ = self._expr("source = T | where code >= 500 | stats count() as n by code, span(`@timestamp`, 5m)")
+        self.assertIn("mult(floor(div(epoch(@timestamp),300000)),300000) as span", expr)
+        self.assertIn('over="code,span"', expr)
+        self.assertIn('q="(code:[500 TO *]) AND @timestamp:*"', expr)
+
+    def test_a_span_with_a_name_is_named_and_can_be_sorted_on(self):
+        expr, _ = self._expr("source = T | stats count() by code, span(@timestamp, 1h) as bin | sort - bin")
+        self.assertIn(" as bin", expr)
+        self.assertIn('by="bin desc"', expr)
+
+    def test_a_grouping_by_a_span_alone_sorts_the_export_by_the_field(self):
+        expr, _ = self._expr("source = T | stats count() by span(`@timestamp`, 1d)")
+        self.assertIn('sort="@timestamp asc"', expr)
+        self.assertNotIn("sort(", expr)
+
+    def test_a_span_that_is_not_a_fixed_width_is_refused(self):
+        for unit in ("1M", "1w", "1y"):
+            with self.assertRaises(ppl.PplUntranslatable):
+                ppl.request("source = T | stats count() by span(`@timestamp`, %s)" % unit, set(), {"@timestamp"}, {"@timestamp"})

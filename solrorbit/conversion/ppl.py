@@ -310,6 +310,19 @@ class _LuceneConditions(_Conditions):
 _AGG = re.compile(r"\s*(?P<fn>[a-z_]+)\s*\(\s*(?P<arg>[^()]*?)\s*\)\s*(?:as\s+(?P<alias>`[^`]+`|\w+))?\s*\Z", re.I)
 
 
+_SPAN_UNITS = {"ms": 1, "s": 1000, "m": 60000, "h": 3600000, "d": 86400000}
+_SPAN = re.compile(r"span\(\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s*,\s*(\d+)\s*([A-Za-z]+)\s*\)(?:\s+as\s+(`[^`]+`|\w+))?\Z", re.I)
+
+
+class _Span(str):
+    """A group key ``span(field, 5m) [as name]``: the field, the width in milliseconds and the name of the column."""
+
+    def __new__(cls, text, field, millis, name):
+        self = super().__new__(cls, text)
+        self.field, self.millis, self.name = field, millis, name
+        return self
+
+
 def _plain_name(name):
     return name.strip().strip("`")
 
@@ -369,6 +382,14 @@ def _parse(query, integer_fields):
             if by.strip():
                 for g in _split_top(by, ","):
                     g = g.strip()
+                    sp = _SPAN.match(g)
+                    if sp:
+                        unit = _SPAN_UNITS.get(sp.group(3).lower() if sp.group(3) != "M" else "M")
+                        if unit is None:
+                            raise PplUntranslatable("the span unit '%s' is not a fixed width in milliseconds" % sp.group(3))
+                        group.append(_Span(g, normalize_field_name(_plain_name(sp.group(1))), int(sp.group(2)) * unit,
+                                           _plain_name(sp.group(4)) if sp.group(4) else "span"))
+                        continue
                     if not re.fullmatch(r"`[^`]+`|[A-Za-z_@][\w.@]*", g):
                         raise PplUntranslatable("the group key '%s' is an expression" % g)
                     group.append(_column(g))
@@ -400,6 +421,8 @@ def to_sql(query, integer_fields=()):
     Returns (sql, collection) where the collection is a plain name or a Jinja2 expression.
     """
     collection, jinja, where, where_raw, group, aggs, fields, sort, limit, offset = _parse(query, integer_fields)
+    if any(isinstance(g, _Span) for g in group):
+        raise PplNeedsStream("a group key span() has no form in Solr's SQL, which has no date truncation")
     aliases = {}
     if aggs is not None:
         select = list(group)
@@ -487,12 +510,16 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     collection, jinja, where_raw, group, aggs, fields, sort, limit, offset = _stream_parts(query, integer_fields)
     if offset is not None:
         raise PplUntranslatable("'head N from M' has no streaming form")
-    if not sort:
+    if not sort and (aggs is None or limit is not None):
         raise PplUntranslatable("a streaming top needs a sort")
     q = " AND ".join(_LuceneConditions(w).parse() for w in where_raw) or "*:*"
-    keys = [normalize_field_name(_plain_name(g)) for g in group]
+    spans = {g.name: g for g in group if isinstance(g, _Span)}
+    keys = [g.name if isinstance(g, _Span) else normalize_field_name(_plain_name(g)) for g in group]
     sort_names = [(normalize_field_name(_plain_name(n)), desc) for n, desc in sort]
     n = limit if limit is not None else 100000
+    if spans:
+        # epoch() fails on a document without the field, so the query keeps the documents that have it
+        q = "(%s) AND %s" % (q, " AND ".join("%s:*" % s.field for s in spans.values())) if q != "*:*" else " AND ".join("%s:*" % s.field for s in spans.values())
     if aggs is None:
         if not fields:
             raise PplUntranslatable("a selection of every field has no stable form: name the fields")
@@ -523,21 +550,28 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     for name, desc in sort_names:
         target = names.get(name)
         if target is None and name in keys:
-            if name in numeric:
+            if name in numeric and name not in spans:
                 left_out.append(name)
                 continue
             target = name
         if target is None:
             raise PplUntranslatable("the sort key '%s' is neither a group key nor an aggregate" % name)
         order_parts.append("%s %s" % (target, "desc" if desc else "asc"))
-    if not order_parts:
+    if sort and not order_parts:
         raise PplUntranslatable("the sort is on numeric group keys only, which a streaming sort cannot take")
     order = ",".join(order_parts)
-    search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_quoted(q), _quoted(_fl(keys + metric_fields)), _quoted("%s asc" % keys[0]))
-    if epochs:
-        search = "select(%s, %s)" % (search, ", ".join(keys + [m for m in dict.fromkeys(metric_fields) if m not in epochs]
-                                                         + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]))
-    rolled = "sort(hashRollup(%s, over=%s, %s), by=%s)" % (search, _quoted(",".join(keys)), ", ".join(metrics), _quoted(order))
+    real = [k for k in keys if k not in spans]
+    first = real[0] if real else next(iter(spans.values())).field
+    search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
+        _quoted(q), _quoted(_fl(real + [s.field for s in spans.values()] + metric_fields)), _quoted("%s asc" % first))
+    if epochs or spans:
+        search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
+                                                         + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
+                                                         + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
+                                                            for s in spans.values()]))
+    rolled = "hashRollup(%s, over=%s, %s)" % (search, _quoted(",".join(keys)), ", ".join(metrics))
+    if order:
+        rolled = "sort(%s, by=%s)" % (rolled, _quoted(order))
     if limit is None:
         return rolled, collection, jinja, left_out
     return "top(n=%d, %s, sort=%s)" % (n, rolled, _quoted(order)), collection, jinja, left_out
