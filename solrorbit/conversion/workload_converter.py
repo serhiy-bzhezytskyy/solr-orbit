@@ -2163,7 +2163,8 @@ def _rename_operation_references(output_dir: str, renames: dict):
     text; longest name first.
     """
     spellings = dict(renames)
-    spellings.update({old.replace("-", "_"): new.replace("-", "_") for old, new in renames.items()})
+    # a name without a hyphen spells itself the same, and its underscore spelling must not replace the new name
+    spellings.update({old.replace("-", "_"): new.replace("-", "_") for old, new in renames.items() if "-" in old})
     names = "|".join(re.escape(old) for old in sorted(spellings, key=len, reverse=True))
     value = re.compile(rf'("(?:operation|name|operation-type)"\s*:\s*")({names})(")')
     tag = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
@@ -4319,6 +4320,17 @@ def _apply_value_changes(op, issues):
         op.clear()
         op.update(changed)
 
+def _name_by_handler(op, upstream_name, path):
+    """Name a PPL operation after the handler of Solr that runs it (sql-, stream- or select-); PPL is OpenSearch's language, not Solr's.
+
+    The references to it are renamed with the rest of the renamed operations."""
+    handler = "select" if "/select?" in path else "stream" if "/stream?" in path else "sql"
+    base = op["name"][len("ppl-"):] if op["name"].startswith("ppl-") else op["name"]
+    if not base.startswith(handler + "-"):
+        base = f"{handler}-{base}"
+    op["name"] = _renamed_operations[upstream_name] = base
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -4378,13 +4390,14 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
                     op["description"] = note
                 for key in ("body", "body-params"):
                     op.pop(key, None)
+                _name_by_handler(op, op_name, sql_path)
                 if "/select?" in sql_path:
                     issues.append("operation '%s' is a PPL selection of every field written for Solr's select handler" % op_name)
                 elif "/stream?expr=" in sql_path:
                     issues.append("operation '%s' is a PPL query written as a streaming expression over /export, which Solr runs without a module" % op_name)
                 else:
                     # the statement goes to the SQL handler, a module of Solr that has to be enabled
-                    _sql_operations.add(op_name)
+                    _sql_operations.update((op_name, op["name"]))  # the schedules name it by either until the references are renamed
                     issues.append("operation '%s' is a PPL query written as a statement of Solr's SQL handler (/sql): start Solr with the module sql" % op_name)
                 return True
         logger.warning("Skipping operation '%s': %s", op_name, reason)

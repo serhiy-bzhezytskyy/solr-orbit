@@ -6938,3 +6938,39 @@ class TestValueChanges(unittest.TestCase):
     def test_another_workload_is_left_alone(self):
         convert_module._source_name[0] = "http_logs"
         self.assertEqual("solarshark", convert_module._with_value_changes("sort_numeric_asc_with_match", "solarshark", []))
+
+
+class TestPplOperationsAreNamedAfterTheSolrHandler(unittest.TestCase):
+    OPERATIONS = ('{"name": "ppl-count", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", '
+                  '"body": {"query": "source = c | stats count()"}},\n'
+                  '{"name": "ppl-every-field", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", '
+                  '"body": {"query": "source = c | where x = 1 | head 5"}},\n'
+                  '{"name": "q7", "operation-type": "raw-request", "path": "/_plugins/_ppl", "method": "POST", '
+                  '"body": {"query": "source = c | stats count()"}}')
+    PROCEDURES = ('{"name": "p", "default": true, "schedule": [{"operation": "ppl-count"}, {"operation": "ppl-every-field"}, '
+                  '{"operation": "q7"}]}')
+
+    def _convert(self):
+        src, dst = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "out")
+        os.makedirs(os.path.join(src, "operations"))
+        os.makedirs(os.path.join(src, "test_procedures"))
+        files = {"workload.json": '{"version": 2, "description": "t", "indices": [{"name": "c"}], '
+                                  '"operations": [{{ benchmark.collect(parts="operations/*.json") }}], '
+                                  '"test_procedures": [{{ benchmark.collect(parts="test_procedures/*.json") }}]}',
+                 "operations/o.json": self.OPERATIONS, "test_procedures/p.json": self.PROCEDURES}
+        for name, text in files.items():
+            with open(os.path.join(src, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "operations", "o.json"), encoding="utf-8") as f:
+            operations = f.read()
+        with open(os.path.join(dst, "test_procedures", "p.json"), encoding="utf-8") as f:
+            return operations, f.read()
+
+    def test_the_name_is_the_handler_that_runs_it_and_the_schedule_follows(self):
+        operations, procedures = self._convert()
+        for name in ("sql-count", "select-every-field", "sql-q7"):
+            self.assertIn('"name": "%s"' % name, operations)
+            self.assertIn('"operation": "%s"' % name, procedures)
+        self.assertNotIn("ppl-", operations)
+        self.assertNotIn("ppl-", procedures)
