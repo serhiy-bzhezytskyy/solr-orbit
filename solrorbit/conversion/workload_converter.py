@@ -48,7 +48,7 @@ from xml.sax.saxutils import escape
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
 from . import ppl
-from .schema import ASF_XML_LICENSE
+from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
 from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
@@ -1130,6 +1130,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
 
     # --- Register the expression functions the operations call ---
     _add_expressions_to_configset(output_dir)
+
+    _rename_setup_parts(output_dir, issues)
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped, issues)
@@ -2671,6 +2673,37 @@ def _write_workloads_parts(output_dir: str, issues: list):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             issues.append(f"{filename}: {said}")
+
+
+# The setup fragments of OpenSearch's common_operations under the names solr-orbit-workloads gives them
+_SOLR_SETUP_PART_NAMES = {"create_index.json": "create_collection.json", "delete_index.json": "delete_collection.json",
+                          "force_merge.json": "optimize.json"}
+
+
+def _rename_setup_parts(output_dir: str, issues: list):
+    """Name the fragments of ``common_operations`` after what Solr calls them, and every place that names a fragment."""
+    parts = os.path.join(output_dir, "common_operations")
+    if not os.path.isdir(parts):
+        return
+    renamed = {old: new for old, new in _SOLR_SETUP_PART_NAMES.items()
+               if os.path.isfile(os.path.join(parts, old)) and not os.path.exists(os.path.join(parts, new))}
+    if not renamed:
+        return
+    for old, new in renamed.items():
+        os.replace(os.path.join(parts, old), os.path.join(parts, new))
+    pattern = re.compile(r"(?<![\w.-])(" + "|".join(re.escape(old) for old in renamed) + r")(?![\w-])")
+    for root, _dirs, files in os.walk(output_dir):
+        for filename in files:
+            if not filename.endswith((".json", ".md")):
+                continue
+            path = os.path.join(root, filename)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            replaced = pattern.sub(lambda m: renamed[m.group(1)], text)
+            if replaced != text:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(replaced)
+    issues[:] = [pattern.sub(lambda m: renamed[m.group(1)], issue) if isinstance(issue, str) else issue for issue in issues]
 
 
 _CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"operation-type": "raw-request", "method": "GET", '
@@ -4547,9 +4580,32 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
             if not os.path.exists(dst_path):
                 os.makedirs(out_root, exist_ok=True)
                 try:
+                    if filename.endswith(".py") and _copy_python_with_licence(src_path, dst_path):
+                        continue
                     shutil.copy2(src_path, dst_path)
                 except OSError as exc:
                     logger.warning("Could not copy '%s': %s", src_path, exc)
+
+
+def _copy_python_with_licence(src_path: str, dst_path: str) -> bool:
+    """Copy a Python file that carries no licence header with the Apache header in front of it, as the workloads repository requires of
+    every source file. A file that has a header of its own (a ``Licensed to`` or ``SPDX-License-Identifier`` line near its top) is left to
+    the plain copy. Returns True when it wrote the file."""
+    try:
+        with open(src_path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return False
+    head = "\n".join(text.splitlines()[:40])
+    if "Licensed to" in head or "SPDX-License-Identifier" in head:
+        return False
+    lines = text.splitlines(keepends=True)
+    shebang = lines[0] if lines and lines[0].startswith("#!") else ""
+    body = "".join(lines[1:]) if shebang else text
+    with open(dst_path, "w", encoding="utf-8") as f:
+        f.write(shebang + ASF_PY_LICENSE + ("\n" if body.strip() else "") + body)
+    shutil.copystat(src_path, dst_path)
+    return True
 
 
 def _is_index_body(path: str) -> bool:

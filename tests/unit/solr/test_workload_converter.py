@@ -1128,7 +1128,8 @@ class TestIndexNameParameter(unittest.TestCase):
 
     def test_a_python_file_that_mentions_it_is_reported_and_not_rewritten(self):
         out, _ = self._convert({"workload.py": "def f(params):\n    return params['index_name']\n"})
-        self.assertEqual("def f(params):\n    return params['index_name']\n", out["workload.py"])
+        self.assertTrue(out["workload.py"].endswith("\ndef f(params):\n    return params['index_name']\n"))
+        self.assertIn("params['index_name']", out["workload.py"])
         self.assertIn("workload.py mentions index_name", out["CONVERTED.md"])
 
 
@@ -1545,6 +1546,16 @@ class TestSearchBodiesNothingNamesAreNotCopied(unittest.TestCase):
         dst = self._convert({"queries/index-body.json": '{"settings": {"index": {"knn": true}}, "mappings": {"properties": {"a": {"type": "keyword"}}}}'})
         self.assertFalse(os.path.exists(os.path.join(dst, "queries", "index-body.json")))
         self.assertTrue(os.path.exists(os.path.join(dst, "queries", "data.json")))
+
+
+    def test_a_python_file_without_a_licence_header_gets_the_apache_header_and_one_with_a_header_is_copied_as_it_is(self):
+        dst = self._convert({"plain.py": "import os\n", "headed.py": "# SPDX-License-Identifier: Apache-2.0\nimport os\n"})
+        with open(os.path.join(dst, "plain.py")) as f:
+            plain = f.read()
+        self.assertTrue(plain.startswith("# Licensed to the Apache Software Foundation (ASF)"))
+        self.assertTrue(plain.endswith("# limitations under the License.\n\nimport os\n"))
+        with open(os.path.join(dst, "headed.py")) as f:
+            self.assertEqual("# SPDX-License-Identifier: Apache-2.0\nimport os\n", f.read())
 
 
 class TestTheIndexBodyThatIsATemplate(unittest.TestCase):
@@ -2632,7 +2643,7 @@ class TestSetupStepsForm(unittest.TestCase):
                         '    {"name": "refresh-after-index", "operation": "refresh"}\n  ]\n}')
             result = convert_opensearch_workload(src, dst)
             out = {}
-            for rel in ("common_operations/delete_index.json", "common_operations/create_index.json", "test_procedures/default.json"):
+            for rel in ("common_operations/delete_collection.json", "common_operations/create_collection.json", "test_procedures/default.json"):
                 with open(os.path.join(dst, rel)) as f:
                     out[rel] = f.read()
             return out, result["issues"]
@@ -2641,9 +2652,9 @@ class TestSetupStepsForm(unittest.TestCase):
         out, issues = self._convert_with_setup_steps(
             ["c"], '{"settings": {"index.number_of_shards": {{number_of_shards | default(5)}}, '
                    '"index.number_of_replicas": {{number_of_replicas | default(1)}}}}')
-        delete = json.loads(out["common_operations/delete_index.json"])["operation"]
+        delete = json.loads(out["common_operations/delete_collection.json"])["operation"]
         self.assertEqual({"operation-type": "delete-collection", "collection": "c", "delete-configset": True, "ignore-missing": True}, delete)
-        create = out["common_operations/create_index.json"]
+        create = out["common_operations/create_collection.json"]
         self.assertIn('"collection": "c"', create)
         self.assertIn('"configset-path": "configsets/c"', create)
         self.assertIn('"num-shards": {{ num_shards | default(1) }}', create)
@@ -2655,7 +2666,7 @@ class TestSetupStepsForm(unittest.TestCase):
     def test_no_replicas_upstream_is_a_replication_factor_of_one(self):
         out, issues = self._convert_with_setup_steps(
             ["c"], '{"settings": {"index.number_of_shards": 1, "index.number_of_replicas": 0}}')
-        self.assertIn('"replication-factor": {{ replication_factor | default(1) }}', out["common_operations/create_index.json"])
+        self.assertIn('"replication-factor": {{ replication_factor | default(1) }}', out["common_operations/create_collection.json"])
         self.assertFalse(any("number_of_shards" in i for i in issues), issues)
 
     def test_every_token_restore_writes_a_raw_expression_unquoted(self):
@@ -2706,12 +2717,12 @@ class TestSetupStepsForm(unittest.TestCase):
 
     def test_with_several_collections_each_gets_its_own_delete_and_create_step(self):
         out, _ = self._convert_with_setup_steps(["a", "b"], '{"settings": {}}')
-        deletes = json.loads("[" + out["common_operations/delete_index.json"] + "]")
+        deletes = json.loads("[" + out["common_operations/delete_collection.json"] + "]")
         self.assertEqual(
             [{"name": "delete-collection-" + c,
               "operation": {"operation-type": "delete-collection", "collection": c, "delete-configset": True,
                             "ignore-missing": True}} for c in ("a", "b")], deletes)
-        creates = out["common_operations/create_index.json"]
+        creates = out["common_operations/create_collection.json"]
         for c in ("a", "b"):
             self.assertIn('"collection": "%s"' % c, creates)
             self.assertIn('"configset-path": "configsets/%s"' % c, creates)
@@ -3172,7 +3183,7 @@ class TestWorkloadsParts(unittest.TestCase):
             convert_opensearch_workload(src, dst)
             with open(os.path.join(dst, "common_operations", "check_cluster_health.json")) as f:
                 self.assertIn("action=CLUSTERSTATUS", f.read())
-            with open(os.path.join(dst, "common_operations", "force_merge.json")) as f:
+            with open(os.path.join(dst, "common_operations", "optimize.json")) as f:
                 self.assertNotIn("wait-for-merges", f.read())
 
     def test_a_part_that_is_not_the_converted_upstream_one_is_left_alone(self):
