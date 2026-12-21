@@ -7147,6 +7147,25 @@ class TestCollectionNameParameterInTheSetup(unittest.TestCase):
         self.assertEqual("c", env.from_string(probe).render())
         self.assertEqual("x", env.from_string(probe).render(collection_name="x"))
 
+    def test_a_config_set_named_after_a_variant_of_the_collection_follows_the_collection(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "index.json"), "w") as f:
+                f.write('{"settings": {}}')
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": "c", "body": "index.json"}], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{"name": "p", "schedule": [{% with collection_name="c", configset_name="c_fast", configset_path="configsets/c_fast" %}'
+                        '{% endwith %}]}')
+            convert_opensearch_workload(src, dst)
+            with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+                text = f.read()
+        opening = re.search(r"\{% with [^%]*%\}", text).group(0)
+        env = jinja2.Environment()
+        probe = opening + "{{ collection_name }}/{{ configset_name }}/{{ configset_path }}{% endwith %}"
+        self.assertEqual("c/c_fast/configsets/c_fast", env.from_string(probe).render())
+        self.assertEqual("x/x_fast/configsets/c_fast", env.from_string(probe).render(collection_name="x"))
+
     def test_several_collections_are_not_renamed_by_one_name(self):
         out = self._convert(["a", "b"])
         self.assertNotIn("collection_name | default('a')", "".join(out.values()))
