@@ -1863,7 +1863,7 @@ def _mark_sql_procedures(output_dir, issues):
                 new = re.sub(r'("default"\s*:\s*)true', r"\1false", block, count=1)
                 if _SQL_MODULE_NOTE not in new:
                     if re.search(r'"description"\s*:\s*"', new):
-                        new = re.sub(r'("description"\s*:\s*"(?:[^"\\]|\\.)*?)"', lambda m: m.group(1) + " " + _SQL_MODULE_NOTE + '"', new, count=1)
+                        new = re.sub(r'("description"\s*:\s*"(?:[^"\\]|\\.)*?)"', lambda m: m.group(1) + (" " if m.group(1)[-1:] in ".!?" else ". ") + _SQL_MODULE_NOTE + '"', new, count=1)
                     else:
                         new = re.sub(r'("name"\s*:\s*"[^"]*",)', lambda m: m.group(1) + ' "description": "%s",' % _SQL_MODULE_NOTE, new, count=1)
                 if new != block:
