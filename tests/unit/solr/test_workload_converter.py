@@ -165,7 +165,7 @@ class TestConvertOpensearchWorkload(unittest.TestCase):
             convert_opensearch_workload(src, dst)
             with open(os.path.join(dst, "test_procedures", "frag.json")) as f:
                 out = f.read()
-            self.assertIn('"collection": "my-index"', out)
+            self.assertIn('"collection": "{{ collection_name | default(\'my-index\') }}"', out)
             self.assertNotIn('"index"', out)
 
     def test_renames_indices_to_collections(self):
@@ -2653,14 +2653,15 @@ class TestSetupStepsForm(unittest.TestCase):
             ["c"], '{"settings": {"index.number_of_shards": {{number_of_shards | default(5)}}, '
                    '"index.number_of_replicas": {{number_of_replicas | default(1)}}}}')
         delete = json.loads(out["common_operations/delete_collection.json"])["operation"]
-        self.assertEqual({"operation-type": "delete-collection", "collection": "c", "delete-configset": True, "ignore-missing": True}, delete)
+        self.assertEqual({"operation-type": "delete-collection", "collection": "{{ collection_name | default('c') }}",
+                          "delete-configset": True, "ignore-missing": True}, delete)
         create = out["common_operations/create_collection.json"]
-        self.assertIn('"collection": "c"', create)
+        self.assertIn('"collection": "{{ collection_name | default(\'c\') }}"', create)
         self.assertIn('"configset-path": "configsets/c"', create)
         self.assertIn('"num-shards": {{ num_shards | default(1) }}', create)
         self.assertIn('"replication-factor": {{ replication_factor | default(2) }}', create)
         self.assertNotIn("settings", create)
-        self.assertIn('"operation": {"operation-type": "commit", "collection": "c"}', out["test_procedures/default.json"])
+        self.assertIn('"operation": {"operation-type": "commit", "collection": "{{ collection_name | default(\'c\') }}"}', out["test_procedures/default.json"])
         self.assertTrue(any("defaults number_of_shards to 5" in i for i in issues), issues)
 
     def test_no_replicas_upstream_is_a_replication_factor_of_one(self):
@@ -7052,3 +7053,56 @@ class TestPplProcedureDescriptionsInSolrWords(unittest.TestCase):
         self.assertNotIn("SQL plugin", text)
         self.assertNotIn("Piped Processing", text)
         self.assertIn("written as Solr requests", text)
+
+
+class TestCollectionNameParameterInTheSetup(unittest.TestCase):
+    def _convert(self, names):
+        """A workload whose procedure deletes and creates through shared fragments inside a with-block that pins index_name, as the originals do."""
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as dst:
+            shared = os.path.join(tmpdir, "common_operations")
+            os.makedirs(shared)
+            with open(os.path.join(shared, "delete_index.json"), "w") as f:
+                f.write('{\n    "operation": "delete-index"\n}')
+            with open(os.path.join(shared, "create_index.json"), "w") as f:
+                f.write('{\n    "operation": {\n        "operation-type": "create-index"\n    }\n}')
+            src = os.path.join(tmpdir, "w")
+            os.makedirs(os.path.join(src, "test_procedures"))
+            with open(os.path.join(src, "index.json"), "w") as f:
+                f.write('{"settings": {}}')
+            with open(os.path.join(src, "workload.json"), "w") as f:
+                json.dump({"indices": [{"name": n, "body": "index.json"} for n in names], "challenges": []}, f)
+            with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+                f.write('{\n  "name": "default",\n  "schedule": [\n'
+                        '    {% with default_index_settings={}, index_name="' + names[0] + '" %}\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/delete_index.json") }},\n'
+                        '    {{ benchmark.collect(parts="../../common_operations/create_index.json") }}\n'
+                        '    {% endwith %}\n  ]\n}')
+            convert_opensearch_workload(src, dst)
+            out = {}
+            for rel in ("common_operations/delete_collection.json", "common_operations/create_collection.json", "test_procedures/default.json"):
+                path = os.path.join(dst, rel)
+                if os.path.isfile(path):
+                    with open(path) as f:
+                        out[rel] = f.read()
+            return out
+
+    def test_one_collection_is_renamed_by_the_parameter_in_the_setup_and_the_with_block(self):
+        out = self._convert(["c"])
+        self.assertIn('"collection": "{{ collection_name | default(\'c\') }}"', out["common_operations/delete_collection.json"])
+        self.assertIn('"collection": "{{ collection_name | default(\'c\') }}"', out["common_operations/create_collection.json"])
+        self.assertIn("collection_name=(collection_name | default('c'))", out["test_procedures/default.json"])
+
+    def test_the_rendered_setup_names_the_old_name_without_the_parameter_and_the_new_one_with_it(self):
+        out = self._convert(["c"])
+        env = jinja2.Environment()
+        create = out["common_operations/create_collection.json"]
+        self.assertIn('"collection": "c"', env.from_string(create).render())
+        self.assertIn('"collection": "x"', env.from_string(create).render(collection_name="x"))
+        opening = re.search(r"\{% with [^%]*%\}", out["test_procedures/default.json"]).group(0)
+        probe = opening + "{{ collection_name }}{% endwith %}"
+        self.assertEqual("c", env.from_string(probe).render())
+        self.assertEqual("x", env.from_string(probe).render(collection_name="x"))
+
+    def test_several_collections_keep_their_names(self):
+        out = self._convert(["a", "b"])
+        self.assertNotIn("collection_name | default('a')", "".join(out.values()))

@@ -1145,6 +1145,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     todos = _workload_py_todos(output_dir, skipped, issues)
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
+    issues.extend(_parameterise_collection_name(output_dir))
     _leave_out_parameter_files_without_counterpart(output_dir, skipped)
     _pass_ef_search_to_vector_search(output_dir)
     if workload_params:
@@ -2288,6 +2289,39 @@ def _rename_index_name_parameter(output_dir: str) -> list:
     notes = ["the workload parameter index_name is renamed collection_name in the JSON and Markdown files"] if renamed else []
     return notes + [f"{path} mentions index_name and was not rewritten: check whether it reads the workload parameter"
                     for path in unrenamed]
+
+
+def _parameterise_collection_name(output_dir: str) -> list:
+    """Let ``collection_name`` rename the one collection of a workload in its setup steps too.
+
+    The search operations already read ``{{ collection_name | default('x') }}``, but the steps that delete, create and fill the
+    collection, and the ``{% with collection_name="x" %}`` blocks of the procedures (which the original pins to the name and which
+    hide the parameter from the setup), name it literally: a run with ``collection_name`` set then deletes ``x``, queries the other
+    name and finds nothing. The default is the name the workload had, so a run without the parameter is unchanged. A workload that
+    declares several collections is left as it is: one name cannot rename them (a prefix would have to).
+    """
+    if len(_declared_collections) != 1:
+        return []
+    name = _declared_collections[0]
+    quoted = re.escape(name)
+    literal = re.compile(r'("(?:collection|target-collection)"\s*:\s*)"%s"' % quoted)
+    pinned = re.compile(r'(\{%%-?\s*with\b[^%%]*?)\bcollection_name\s*=\s*"%s"' % quoted)
+    changed = False
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            new_text = literal.sub(lambda m: m.group(1) + '"{{ collection_name | default(\'%s\') }}"' % name, text)
+            new_text = pinned.sub(lambda m: m.group(1) + "collection_name=(collection_name | default('%s'))" % name, new_text)
+            if new_text != text:
+                changed = True
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
+    return ["the steps that delete, create and fill the collection take the workload parameter collection_name (default '%s')" % name] if changed else []
 
 
 def _find_operation(workload, op_name):
