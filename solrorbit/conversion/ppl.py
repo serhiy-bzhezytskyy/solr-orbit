@@ -21,6 +21,7 @@ operation stays out of the conversion.
 
 Conventions that Solr's SQL needs and PPL does not have:
 
+* a field named ``@...`` in a selection, a sort or an aggregate is refused: Solr's ``fl`` fails on a list that starts with such a name;
 * a selection of every field is refused, since ``SELECT *`` fails on a schema with fields the handler cannot export;
 * an empty string is not indexed, so ``field != ''`` is ``field IS NOT NULL``;
 * an unaliased ``count()`` of a grouping is aliased ``c``, since the handler sorts by a named column;
@@ -30,7 +31,7 @@ Conventions that Solr's SQL needs and PPL does not have:
 * a grouping by two fields or more, or sorted by a count and a field, runs with ``aggregationMode=map_reduce``: in the default ``facet`` mode the
   handler silently drops the documents that lack one of the fields, and refuses a sort on a count and a field. ``map_reduce`` fails on a
   group key of an integer type (``java.lang.Integer cannot be cast to java.lang.Long``), so a grouping by two fields one of which is of an integer type stays in ``facet`` mode, unless it sorts by several keys, which only
-  ``map_reduce`` takes;
+  ``map_reduce`` takes, and such a grouping that sorts by several keys is refused, since neither mode runs it;
 * a grouped ``COUNT(DISTINCT)`` with no ``WHERE`` gets ``WHERE <first group field> IS NOT NULL``, which every document that is grouped satisfies:
   the handler refuses the statement without a ``WHERE``.
 """
@@ -306,6 +307,12 @@ def to_sql(query, integer_fields=()):
         plain = _plain_name(name)
         key = _column(aliases[plain]) if plain in aliases else _column(name)
         order.append(key + (" DESC" if desc else " ASC" if len(sort) > 1 else ""))
+    used = [e for e in select if e != "*"] + [k for k, _ in sort]
+    if any(re.search(r"(?<![\w`])`?@", str(e)) for e in used):
+        # Solr's fl parameter fails on a field list that starts with a field named @...: 'Error parsing fieldname: Expected identifier at
+        # pos 0' (reproduced with a streaming expression and /select, without SQL). The handler puts a sorted or aggregated field first.
+        raise PplUntranslatable("a field whose name starts with @ in the selection, a sort or an aggregate: Solr's fl parameter cannot "
+                                "start with it")
     if group and not where and any(expr.startswith("COUNT(DISTINCT") for _, expr, _ in (aggs or [])):
         where.append("%s IS NOT NULL" % group[0])
     sql = "SELECT %s FROM %s" % (", ".join(select), "JJ_COLLECTION")
@@ -322,7 +329,12 @@ def to_sql(query, integer_fields=()):
     elif aggs is None:
         sql += " LIMIT 100000"
     keys = [_plain_name(g) for g in group]
-    # a sort on several keys is refused in facet mode, so there it is map_reduce whatever the keys are
+    if group and len(sort) > 1 and any(k in integer_fields for k in keys):
+        # facet mode refuses a sort on several keys, and map_reduce throws 'cannot be cast to java.lang.Long' on a key of an integer type
+        raise PplUntranslatable("a grouping by a field of an integer type sorted by several keys has no mode that Solr's SQL runs "
+                                "(facet refuses the sort, map_reduce fails on the key)")
+    # a sort on several keys is refused in facet mode, so there it is map_reduce
+
     mode = "map_reduce" if group and (len(sort) > 1 or (len(group) > 1 and not any(k in integer_fields for k in keys))) else None
     return sql, collection, jinja, mode, offset is not None and bool(group)
 

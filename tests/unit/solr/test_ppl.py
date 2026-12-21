@@ -113,3 +113,24 @@ class TestSelectionsAndAliases(unittest.TestCase):
     def test_a_reserved_alias_is_quoted_in_the_sort_too(self):
         self.assertEqual("SELECT client_ip, COUNT(*) AS `count` FROM T GROUP BY client_ip ORDER BY `count` DESC",
                          sql("source = T | stats count() as count by client_ip | sort - count"))
+
+
+class TestFieldsNamedWithAnAt(unittest.TestCase):
+    def test_such_a_field_in_a_selection_sort_or_aggregate_is_refused(self):
+        for query in ("source = T | fields `@timestamp` | head 5",
+                      "source = T | where a = 1 | sort `@timestamp`, trace_id | fields request_url | head 5",
+                      "source = T | stats min(`@timestamp`) as first by client_ip"):
+            with self.assertRaises(ppl.PplUntranslatable) as caught:
+                sql(query)
+            self.assertIn("starts with @", str(caught.exception))
+
+    def test_in_a_filter_only_it_is_kept(self):
+        self.assertEqual("SELECT COUNT(*) FROM T WHERE `@timestamp` >= '2023-01-01T00:00:00Z'",
+                         sql("source = T | where `@timestamp` >= '2023-01-01 00:00:00' | stats count()"))
+
+
+class TestNoModeRunsIt(unittest.TestCase):
+    def test_an_integer_key_with_a_sort_on_several_keys_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.to_sql("source = T | stats count() as c by elb_status_code, type | sort - c, type", {"elb_status_code"})
+        ppl.to_sql("source = T | stats count() as c by elb_status_code, type | sort - c", {"elb_status_code"})
