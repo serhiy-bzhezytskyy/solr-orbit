@@ -5053,10 +5053,10 @@ class TestBareStepsOverSeveralCollections(unittest.TestCase):
 
 
 class TestHttpLogsProceduresWithoutASolrCounterpart(unittest.TestCase):
-    """http_logs' gRPC and reindex procedures exist for something Solr has no counterpart of: they are left out. The ingest-pipeline procedure is kept:
-    its pipelines are update chains of the config set."""
+    """http_logs' gRPC procedure exists for something Solr has no counterpart of: it is left out. The ingest-pipeline procedure is kept:
+    its pipelines are update chains of the config set, and so is the reindex one: a streaming expression does the copy."""
 
-    def test_the_two_procedures_are_removed_and_the_others_kept(self):
+    def test_the_grpc_procedure_is_removed_and_the_others_kept(self):
         out = tempfile.mkdtemp()
         os.makedirs(os.path.join(out, "test_procedures"))
         path = os.path.join(out, "test_procedures", "default.json")
@@ -5068,13 +5068,13 @@ class TestHttpLogsProceduresWithoutASolrCounterpart(unittest.TestCase):
         convert_module._remove_excluded_tasks(out, "http_logs", issues)
         with open(path) as f:
             kept = [p["name"] for p in json.loads(f.read())]
-        self.assertEqual(["append-no-conflicts", "append-index-only-with-ingest-pipeline", "update"], kept)
-        self.assertEqual(2, sum(1 for i in issues if i.startswith("removed procedure")), issues)
+        self.assertEqual(["append-no-conflicts", "append-index-only-with-ingest-pipeline", "append-no-conflicts-index-reindex-only", "update"], kept)
+        self.assertEqual(1, sum(1 for i in issues if i.startswith("removed procedure")), issues)
 
 
 class TestCollectionOnlyAReindexFilled(unittest.TestCase):
-    """http_logs declares ``reindexed-logs`` for the reindex alone; with the reindex left out nothing loads it, and an empty
-    collection would still be created, committed, merged and given a sorted config set in every procedure."""
+    """http_logs declares ``reindexed-logs`` for the reindex alone; only the procedure of the reindex creates it, otherwise an empty
+    collection would be created, committed, merged and given a sorted config set in every procedure."""
 
     def _convert(self, name):
         src = os.path.join(tempfile.mkdtemp(), name)
@@ -5101,6 +5101,69 @@ class TestCollectionOnlyAReindexFilled(unittest.TestCase):
     def test_another_workload_keeps_a_collection_of_that_name(self):
         out, _, _ = self._convert("something_else")
         self.assertEqual(["logs-a", "reindexed-logs", "logs-b"], [c["name"] for c in out["collections"]])
+
+
+class TestReindexAsAStreamingExpression(unittest.TestCase):
+    """OpenSearch's reindex of several indexes into one is a streaming expression here: REINDEXCOLLECTION takes one source and creates and
+    locks its own target."""
+
+    REINDEX = {"name": "reindex", "operation": {"operation-type": "reindex", "request_timeout": 7200,
+                                                "body": {"source": {"index": "logs-*"}, "dest": {"index": "reindexed-logs"}}}}
+
+    def _convert(self, reindex=None):
+        src = os.path.join(tempfile.mkdtemp(), "http_logs")
+        os.makedirs(src)
+        self.addCleanup(__import__("shutil").rmtree, os.path.dirname(src))
+        with open(os.path.join(src, "index.json"), "w") as f:
+            f.write(json.dumps({"mappings": {"properties": {"@timestamp": {"type": "date"}, "clientip": {"type": "ip"},
+                                                              "request": {"type": "text", "fields": {"raw": {"type": "keyword", "ignore_above": 256}}}, "status": {"type": "integer"}}}}))
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            f.write(json.dumps({
+                "indices": [{"name": n, "body": "index.json"} for n in ("logs-a", "reindexed-logs", "logs-b")],
+                "corpora": [{"name": "c", "documents": [{"target-index": "logs-a", "source-file": "a.json", "document-count": 1}]}],
+                "test_procedures": [{"name": "p", "default": True, "schedule": [reindex or self.REINDEX]}],
+            }, indent=2))
+        dst = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, dst)
+        result = convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "workload.json")) as f:
+            # the shard and replica counts are template values; the rest of the file is JSON
+            return re.sub(r"\{\{ (?:num_shards|replication_factor) \| default\(1\) \}\}", "1", f.read()), result
+
+    def test_the_task_merges_the_exports_of_the_sources_into_the_destination(self):
+        text, result = self._convert()
+        out = json.loads(text)
+        schedule = out["test_procedures"][0]["schedule"]
+        self.assertEqual(["delete-collection-reindexed-logs", "create-collection-reindexed-logs", "reindex"], [s["name"] for s in schedule])
+        self.assertEqual("configsets/logs-a", schedule[1]["operation"]["configset-path"])
+        # the collection is not declared, so the config set is named here: the param source has nothing to read it from
+        self.assertEqual("{{ collection_prefix | default('') }}reindexed-logs", schedule[1]["operation"]["configset"])
+        task = schedule[-1]["operation"]
+        self.assertEqual("streaming-expression", task["operation-type"])
+        self.assertEqual(7200, task["request-timeout"])
+        expr = task["expression"]
+        self.assertIn("merge(search({{ collection_prefix | default('') }}logs-a,", expr)
+        self.assertIn("{{ collection_prefix | default('') }}logs-b,", expr)
+        self.assertNotIn("search({{ collection_prefix | default('') }}reindexed-logs", expr)
+        self.assertIn("update({{ collection_prefix | default('') }}reindexed-logs", expr)
+        self.assertIn('includeStoredFields="true"', expr)
+
+    def test_a_name_that_starts_with_an_at_sign_ends_the_list_and_a_copy_target_is_not_read(self):
+        text, _ = self._convert()
+        expr = json.loads(text)["test_procedures"][0]["schedule"][-1]["operation"]["expression"]
+        fl = re.search(r'fl="([^"]*)"', expr).group(1).split(",")
+        self.assertEqual("id", fl[0])
+        self.assertEqual("@timestamp", fl[-1])
+        self.assertNotIn("request_raw", fl)
+        self.assertIn("select(merge(", expr)
+        self.assertNotIn('"@timestamp" as', expr)
+
+    def test_a_reindex_with_options_is_left_out_with_a_reason(self):
+        op = json.loads(json.dumps(self.REINDEX))
+        op["operation"]["body"]["script"] = {"source": "ctx._source.x = 1"}
+        text, result = self._convert(op)
+        self.assertNotIn("streaming-expression", text)
+        self.assertTrue(any("plain copy" in i or "reindex" in i for i in result["skipped"] + result["issues"]), result)
 
 
 class TestParametersOfLeftOutFeatures(unittest.TestCase):

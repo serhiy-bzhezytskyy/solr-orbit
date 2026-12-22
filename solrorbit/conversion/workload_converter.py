@@ -416,9 +416,6 @@ _EXCLUDED_PROCEDURES = {
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
         "it indexes over OpenSearch's gRPC transport (the proto-bulk operation); Solr has no gRPC indexing endpoint",
-    ("http_logs", "append-no-conflicts-index-reindex-only"):
-        "its one measured task is the reindex of all seven indexes into one; Solr's REINDEXCOLLECTION takes one source and creates its "
-        "own target, so with the task left out the procedure would only index, under a name that promises a reindex",
     ("geonames", "polling-ingest-index-only"):
         "it measures OpenSearch pulling documents from a Kafka topic into an index (ingestion_source); Solr has no such ingestion, "
         "its Kafka consumer is the CrossDC manager, a separate process that replays mirrored Solr requests",
@@ -454,6 +451,8 @@ _LEFT_OUT_OPERATIONS.update({
     ("vectorsearch", name): "it builds or searches a faiss index, and faiss is a native library of the k-NN plugin that Solr does not have"
     for name in _FAISS_OPERATIONS})
 _source_name = [""]
+# the directory being written, for the passes that convert an operation without being given it
+_output_dir = [""]
 # The procedure that is the default of a workload whose upstream marks none, by the workload's folder (the first one left otherwise)
 _DEFAULT_PROCEDURES = {"neural_search": "semantic-search"}
 # The bodies of the search pipelines the workload creates, by id: a hybrid query's request names one
@@ -475,8 +474,7 @@ _UNUSED_COLLECTIONS = {
     ("vectorsearch", "faiss_sq_index"):
         "only the faiss phases of the combined-engine procedure use it, and Solr does not have the faiss engine",
     ("http_logs", "reindexed-logs"):
-        "only the reindex fills it and the reindex is left out (REINDEXCOLLECTION takes one source and creates its own target), "
-        "so it would stay empty",
+        "only the reindex fills it, and the procedure of the reindex creates it itself, so no other procedure makes an empty one",
 }
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
@@ -1014,6 +1012,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _template_vars.clear()
     _template_vars.update(workload_params or {})
     _source_name[0] = os.path.basename(os.path.abspath(source_dir))
+    _output_dir[0] = output_dir
     from .schema import set_shape_field_type
     set_shape_field_type(shape_field_type)
     _renamed_operations.clear()
@@ -1024,6 +1023,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _ingest_chains.clear()
     _ingest_refused.clear()
     _geoip_operations.clear()
+    _reindex_targets.clear()
     _hybrid_workload[0] = _has_hybrid_query(source_dir)
     set_search_pipelines({})
     _transforms.clear()
@@ -1128,6 +1128,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _mark_sql_procedures(output_dir, issues)
     _write_workloads_parts(output_dir, issues)
     _write_workloads_tasks(output_dir, issues)
+    _add_reindex_target(output_dir, issues)
     _drop_inert_keys(output_dir)
     _rename_corpus_target(output_dir)
     _name_solr_in_descriptions(output_dir)
@@ -3047,6 +3048,44 @@ def _write_workloads_tasks(output_dir: str, issues: list):
         issues.extend(f"{entry}: {what} written as in the shared parts" for *_rest, what in sorted(edits))
 
 
+def _add_reindex_target(output_dir: str, issues: list):
+    """Put the deletion and the creation of the destination of a reindex in front of its task: no other procedure declares it, so nothing
+    else makes it, and a second run starts from an empty one."""
+    if not _reindex_targets:
+        return
+    prefix = "{{ collection_prefix | default('') }}"
+    # the procedures sit in files of test_procedures/, or in workload.json itself
+    found = [("workload.json", os.path.join(output_dir, "workload.json"))]
+    found += [(entry, os.path.join(root, entry)) for root, _dirs, names in os.walk(os.path.join(output_dir, "test_procedures"))
+              for entry in names if entry.endswith(".json")]
+    if True:
+        for entry, path in found:
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            spans = _object_spans(text)
+            done = False
+            for start in sorted(spans, reverse=True):
+                body = text[start:spans[start]]
+                task = re.match(r'\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"operation"\s*:\s*\{\s*"operation-type"\s*:\s*"streaming-expression"', body)
+                if not task or task.group(1) not in _reindex_targets:
+                    continue
+                dest, first = _reindex_targets[task.group(1)]
+                steps = (
+                    '{"name": "delete-collection-%(d)s", "operation": {"operation-type": "delete-collection", "collection": "%(p)s%(d)s", '
+                    '"delete-configset": true, "ignore-missing": true}},\n        '
+                    '{"name": "create-collection-%(d)s", "operation": {"operation-type": "create-collection", "collection": "%(p)s%(d)s", '
+                    '"configset": "%(p)s%(d)s", "configset-path": "configsets/%(f)s", "num-shards": {{ num_shards | default(1) }}, '
+                    '"replication-factor": {{ replication_factor | default(1) }}}},\n        ') % {"d": dest, "p": prefix, "f": first}
+                text = text[:start] + steps + text[start:]
+                done = True
+            if done:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                issues.append(f"{entry}: the destination of the reindex is deleted and created before it, from the config set of its first source")
+
+
 def _has_auto_date_histogram(aggs: dict) -> bool:
     """Return True if any aggregation (at any nesting level) uses auto_date_histogram."""
     for agg_def in aggs.values():
@@ -4630,6 +4669,66 @@ def _name_by_handler(op, upstream_name, path):
     op["name"] = _renamed_operations[upstream_name] = base
 
 
+# the collections a reindex creates for its destination, by task name: (collection, config set directory, source collections)
+_reindex_targets = {}
+
+_REINDEX_FIELD = re.compile(r"[@\w.-]+")
+
+
+def _reindex_fields(configset_dir: str):
+    """The fields a copy of a collection must carry: every stored field that no copyField fills and that Solr does not keep for itself.
+    A name that starts with @ goes last, because /export refuses it at the start of a list. None when the schema cannot be read."""
+    import xml.etree.ElementTree as ET
+    path = os.path.join(configset_dir, "schema.xml")
+    if not os.path.isfile(path):
+        return None
+    root = ET.parse(path).getroot()
+    filled = {c.get("dest") for c in root.iter("copyField")}
+    fields = [f.get("name") for f in root.iter("field")
+              if f.get("stored", "true") != "false" and f.get("name") not in filled and not f.get("name", "_").startswith("_")]
+    if not fields or not all(_REINDEX_FIELD.fullmatch(f) for f in fields):
+        return None
+    return [f for f in fields if not f.startswith("@")] + [f for f in fields if f.startswith("@")]
+
+
+def _convert_reindex(op, issues, skipped, output_dir):
+    """Write OpenSearch's reindex of several indexes into one as a streaming expression: ``merge`` of the ``/export`` of each source into
+    ``update`` of the destination, which REINDEXCOLLECTION cannot do (one source, and it creates and locks its own).
+
+    The destination is created by the procedure (see ``_add_reindex_target``), from the config set of the first source. A field the
+    config set fills by copyField is not read; one with no doc values is read from its stored value (``includeStoredFields``)."""
+    body = op.get("body") if isinstance(op.get("body"), dict) else {}
+    source = (body.get("source") or {}).get("index")
+    dest = (body.get("dest") or {}).get("index")
+    sources = [c for c in _declared_collections if isinstance(source, str) and any(fnmatch.fnmatchcase(c, p.strip()) for p in source.split(","))]
+    if not sources or not isinstance(dest, str) or dest in _declared_collections or set(body) - {"source", "dest"} \
+            or set(body["source"]) - {"index"} or set(body["dest"]) - {"index"}:
+        return _exclude(op, "its source, destination or options are not a plain copy of declared collections into a new one", skipped)
+    fields = _reindex_fields(os.path.join(output_dir or _output_dir[0], "configsets", sources[0]))
+    if fields is None:
+        return _exclude(op, f"the config set of '{sources[0]}' does not give a field list a copy can be written from", skipped)
+    prefix = "{{ collection_prefix | default('') }}"
+    fl = ",".join(["id"] + [f for f in fields if f != "id"]) if "id" in fields else None
+    if fl is None:
+        return _exclude(op, "the schema has no id field to merge the sources on", skipped)
+    searches = ", ".join(f'search({prefix}{c}, q="*:*", fl="{fl}", sort="id asc", qt="/export", includeStoredFields="true")' for c in sources)
+    expression = (f"commit({prefix}{dest}, batchSize=500, update({prefix}{dest}, batchSize=500, "
+                  f"select(merge({searches}, on=\"id asc\"), {', '.join(fields)})))")
+    timeout = op.get("request_timeout")
+    for key in list(op):
+        if key not in ("name",):
+            op.pop(key)
+    op.update({"operation-type": "streaming-expression", "collection": f"{prefix}{dest}", "expression": expression})
+    if timeout is not None:
+        op["request-timeout"] = timeout
+    _reindex_targets[op.get("name", "reindex")] = (dest, sources[0])
+    note = (f"reindex: written as a streaming expression that merges the export of {', '.join(sources)} into '{dest}', which the "
+                  f"procedure creates from the config set of '{sources[0]}'; REINDEXCOLLECTION takes one source and creates and locks its own")
+    if note not in issues:
+        issues.append(note)
+    return True
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -4653,6 +4752,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if (_source_name[0], op_name) in _LEFT_OUT_OPERATIONS:
         return _exclude(op, _LEFT_OUT_OPERATIONS[(_source_name[0], op_name)], skipped)
+
+    if op_type == "reindex":
+        return _convert_reindex(op, issues, skipped, output_dir)
 
     if op_type in _TRANSFORM_OPS:
         _register_transform(op)
