@@ -4423,8 +4423,11 @@ class TestConvertingIntoAnExistingFolder(unittest.TestCase):
     def _source(self, top):
         source = os.path.join(top, "w")
         os.makedirs(os.path.join(source, "common_operations"))
+        os.makedirs(os.path.join(source, "operations"))
         files = {
-            "workload.json": '{"indices": [{"name": "w", "body": "index.json"}], "operations": [], "test_procedures": ['
+            # with more than one collection, the conversion writes the folder of the config set here as a path from the root
+            "operations/default.json": '{"name": "make", "operation-type": "create-index", "index": "w"}',
+            "workload.json": '{"indices": [{"name": "w", "body": "index.json"}, {"name": "v", "body": "index.json"}], "operations": [], "test_procedures": ['
                              '{"name": "p", "schedule": [{{ benchmark.collect(parts="common_operations/workload_setup.json") }}]}]}',
             "index.json": '{"mappings": {"properties": {"f": {"type": "keyword"}}}}',
             "files.txt": "first\n",

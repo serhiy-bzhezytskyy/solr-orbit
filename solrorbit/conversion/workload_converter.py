@@ -1013,12 +1013,18 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
         result = _convert_into(source_dir, os.path.join(stage, os.path.basename(target)), workload_params, shape_field_type)
         # the stage holds the output and any shared folder a fragment names beside it. Only contents are moved over: copytree
         # would also give the folders that exist, the parent of the output among them, the permissions of the temporary one
+        # an operation may name a file of the output by its path from the root: the temporary folder is taken out of it
+        staged = os.path.basename(stage) + os.sep
         for root, _dirs, files in os.walk(stage):
             into = os.path.normpath(os.path.join(parent, os.path.relpath(root, stage)))
             os.makedirs(into, exist_ok=True)
             for name in files:
-                shutil.copyfile(os.path.join(root, name), os.path.join(into, name))
-    result["output_dir"] = output_dir
+                with open(os.path.join(root, name), "rb") as source:
+                    content = source.read()
+                with open(os.path.join(into, name), "wb") as destination:
+                    destination.write(content.replace(staged.encode(), b""))
+    result["output_dir"] = target
+    result["issues"] = [issue.replace(staged, "") for issue in result["issues"]]
     return result
 
 
