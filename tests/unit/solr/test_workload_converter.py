@@ -3927,6 +3927,40 @@ class TestVariantsAndOptimizeTimeout(unittest.TestCase):
         self.assertIn('"operation-type": "search", "request-timeout": {{ request_timeout | default(60) | tojson }}', operations)
 
 
+class TestParameterFilesOfWhatIsLeftOut(unittest.TestCase):
+    def test_only_the_files_of_what_is_left_out_go(self):
+        from solrorbit.conversion import workload_converter as wc
+        src, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for root, procedures in ((src, ["default", "multimodal_search", "sparse_search"]), (out, ["default"])):
+            os.makedirs(os.path.join(root, "test_procedures"))
+            for name in procedures:
+                open(os.path.join(root, "test_procedures", name + ".json"), "w").close()
+        params = {
+            "aoss/a.json": {"target_index_body": "indices/lucene-index.json"},
+            "faiss.json": {"target_index_body": "indices/faiss-index.json"},
+            "train/t.json": {"train_index_body": "indices/nmslib-index.json"},
+            "semantic.json": {"index_body": "indices/semanticfield/quora_semantic_field.json"},
+            "nested/n.json": {"default_ingest_pipeline": "nlp-default-ingest-pipeline-sparse-embedding"},
+            "multimodal_search.json": {"index_body": "indices/abo.json"},
+            "lucene.json": {"target_index_body": "indices/lucene-index.json"},
+            "combined.json": {"faiss_fp32_index_body": "indices/faiss-index.json", "lucene_fp32_index_body": "indices/lucene-index.json"},
+        }
+        for rel, data in params.items():
+            path = os.path.join(out, "params", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        open(os.path.join(out, "raw_data_prep_script.zip"), "w").close()
+        skipped = []
+        wc._leave_out_parameter_files_of_what_is_left_out(out, src, skipped)
+        left = sorted(os.path.relpath(os.path.join(r, f), os.path.join(out, "params"))
+                      for r, _d, files in os.walk(os.path.join(out, "params")) for f in files)
+        self.assertEqual(["combined.json", "lucene.json"], left)
+        self.assertFalse(os.path.exists(os.path.join(out, "params", "aoss")))
+        self.assertFalse(os.path.exists(os.path.join(out, "raw_data_prep_script.zip")))
+        self.assertEqual(7, len(skipped))
+
+
 class TestFastIndexSettings(unittest.TestCase):
     SOLRCONFIG = ("<config>\n  <updateHandler class=\"solr.DirectUpdateHandler2\">\n    <autoCommit>\n"
                   "      <maxTime>${solr.autoCommit.maxTime:15000}</maxTime>\n      <openSearcher>false</openSearcher>\n"

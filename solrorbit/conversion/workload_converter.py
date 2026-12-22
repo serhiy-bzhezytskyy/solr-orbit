@@ -1169,6 +1169,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
     issues.extend(_parameterise_collection_name(output_dir))
+    _leave_out_parameter_files_of_what_is_left_out(output_dir, source_dir, skipped)
     _drop_index_body_parameter(output_dir)
     _leave_out_parameter_files_without_counterpart(output_dir, skipped)
     _pass_ef_search_to_vector_search(output_dir)
@@ -4376,6 +4377,60 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
 
 # parameters of an OpenSearch workload that name a switch Solr does not have
 _PARAMETERS_WITHOUT_COUNTERPART = ("concurrent_segment_search_enabled",)
+
+
+# the keys of a parameter file that name the index body, and what in such a name asks for something Solr does not have
+_INDEX_BODY_KEYS = ("index_body", "target_index_body", "train_index_body")
+_PIPELINE_KEYS = ("default_ingest_pipeline", "ingest_pipeline")
+
+
+def _leave_out_parameter_files_of_what_is_left_out(output_dir: str, source_dir: str, skipped: list):
+    """Take out the parameter files that only set up what the conversion left out.
+
+    A file is left out when it is for Amazon OpenSearch Serverless, when its index body is for the faiss or nmslib engine or for a
+    ``semantic`` field, when its ingest pipeline embeds sparse weights or images, or when it is named after a procedure file that the
+    conversion removed. A file that also names a Lucene index (``combined-engine``) keeps its own keys and stays."""
+    def stems(root):
+        folder = os.path.join(root, "test_procedures")
+        return {f[:-len(".json")] for f in os.listdir(folder) if f.endswith(".json")} if os.path.isdir(folder) else set()
+
+    gone = stems(source_dir) - stems(output_dir)
+    for root, _dirs, files in os.walk(os.path.join(output_dir, "params")):
+        for entry in sorted(files):
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            relative = os.path.relpath(path, output_dir)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            bodies = " ".join(str(data[k]) for k in _INDEX_BODY_KEYS if k in data).lower()
+            pipelines = " ".join(str(data[k]) for k in _PIPELINE_KEYS if k in data).lower()
+            if "aoss" in relative.split(os.sep):
+                why = "it is for Amazon OpenSearch Serverless"
+            elif re.search(r"faiss|nmslib", bodies):
+                why = "its index is for an engine Solr does not have"
+            elif re.search(r"semantic[_-]?field", bodies):
+                why = "its index has a semantic field, which Solr does not have"
+            elif re.search(r"sparse|multimodal", pipelines):
+                why = "its ingest pipeline embeds sparse weights or images, which is left out"
+            elif any(entry[:-len(".json")].startswith(stem) for stem in gone):
+                why = "the procedure it is named after is left out"
+            else:
+                continue
+            os.remove(path)
+            skipped.append(f"{relative} (not shipped: {why})")
+    script = os.path.join(output_dir, "raw_data_prep_script.zip")
+    if "multimodal_search" in gone and os.path.isfile(script):
+        os.remove(script)
+        skipped.append("raw_data_prep_script.zip (not shipped: it prepares the corpus of the multimodal procedure, which is left out)")
+    for root, dirs, files in os.walk(os.path.join(output_dir, "params"), topdown=False):
+        if not dirs and not files:
+            os.rmdir(root)
 
 
 def _leave_out_parameter_files_without_counterpart(output_dir: str, skipped: list):
