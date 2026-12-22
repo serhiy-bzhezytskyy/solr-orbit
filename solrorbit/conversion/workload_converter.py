@@ -1169,7 +1169,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
     issues.extend(_parameterise_collection_name(output_dir))
-    _leave_out_parameter_files_of_what_is_left_out(output_dir, source_dir, skipped)
+    _leave_out_parameter_files_of_what_is_left_out(output_dir, source_dir, skipped, workload_params)
     _drop_index_body_parameter(output_dir)
     _leave_out_parameter_files_without_counterpart(output_dir, skipped)
     _pass_ef_search_to_vector_search(output_dir)
@@ -4382,14 +4382,17 @@ _PARAMETERS_WITHOUT_COUNTERPART = ("concurrent_segment_search_enabled",)
 # the keys of a parameter file that name the index body, and what in such a name asks for something Solr does not have
 _INDEX_BODY_KEYS = ("index_body", "target_index_body", "train_index_body")
 _PIPELINE_KEYS = ("default_ingest_pipeline", "ingest_pipeline")
+# what of a parameter file is written into the config sets by the conversion, so that a run cannot change it
+_CONFIGSET_KEYS = ("target_index_dimension", "target_index_space_type", "compression_level", "mode", "target_dataset_filter_attributes")
 
 
-def _leave_out_parameter_files_of_what_is_left_out(output_dir: str, source_dir: str, skipped: list):
+def _leave_out_parameter_files_of_what_is_left_out(output_dir: str, source_dir: str, skipped: list, workload_params: dict = None):
     """Take out the parameter files that only set up what the conversion left out.
 
     A file is left out when it is for Amazon OpenSearch Serverless, when its index body is for the faiss or nmslib engine or for a
     ``semantic`` field, when its ingest pipeline embeds sparse weights or images, or when it is named after a procedure file that the
-    conversion removed. A file that also names a Lucene index (``combined-engine``) keeps its own keys and stays."""
+    conversion removed. When the conversion was given the parameters of a vector field, a file that asks for another dimension, similarity,
+    encoder or filter attributes is left out too: the config sets are written for the given ones, and a run of the file is refused."""
     def stems(root):
         folder = os.path.join(root, "test_procedures")
         return {f[:-len(".json")] for f in os.listdir(folder) if f.endswith(".json")} if os.path.isdir(folder) else set()
@@ -4420,6 +4423,9 @@ def _leave_out_parameter_files_of_what_is_left_out(output_dir: str, source_dir: 
                 why = "its ingest pipeline embeds sparse weights or images, which is left out"
             elif any(entry[:-len(".json")].startswith(stem) for stem in gone):
                 why = "the procedure it is named after is left out"
+            elif (workload_params or {}).get("target_index_dimension") is not None and data.get("target_index_dimension") is not None \
+                    and any(str(data.get(k)) != str(workload_params.get(k)) for k in _CONFIGSET_KEYS):
+                why = "its vector field differs from the one the config sets were written for; convert with this file to run it"
             else:
                 continue
             os.remove(path)

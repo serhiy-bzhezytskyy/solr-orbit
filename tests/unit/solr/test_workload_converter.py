@@ -3960,6 +3960,20 @@ class TestParameterFilesOfWhatIsLeftOut(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out, "raw_data_prep_script.zip")))
         self.assertEqual(7, len(skipped))
 
+    def test_a_file_for_another_vector_field_than_the_converted_one_goes(self):
+        from solrorbit.conversion import workload_converter as wc
+        src, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+        given = {"target_index_dimension": 128, "target_index_space_type": "l2"}
+        os.makedirs(os.path.join(out, "params"))
+        for name, data in {"same.json": given, "wider.json": dict(given, target_index_dimension=768),
+                           "quantized.json": dict(given, compression_level="32x"),
+                           "filtered.json": dict(given, target_dataset_filter_attributes=["color"]),
+                           "no-vector.json": {"query_k": 10}}.items():
+            with open(os.path.join(out, "params", name), "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        wc._leave_out_parameter_files_of_what_is_left_out(out, src, [], given)
+        self.assertEqual(["no-vector.json", "same.json"], sorted(os.listdir(os.path.join(out, "params"))))
+
 
 class TestFastIndexSettings(unittest.TestCase):
     SOLRCONFIG = ("<config>\n  <updateHandler class=\"solr.DirectUpdateHandler2\">\n    <autoCommit>\n"
