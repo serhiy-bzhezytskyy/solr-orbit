@@ -79,6 +79,24 @@ class TestPplToSql(unittest.TestCase):
         self.assertIn('div(sum(b_value),if(gt(sum(b_present),0),sum(b_present),1)),"null") as ab', expr)
         self.assertNotIn("avg(", expr)
 
+    def test_an_eval_of_arithmetic_is_computed_per_document_and_null_adds_nothing(self):
+        path, _ = ppl.request("source = T | eval tb = a + b | stats sum(tb) as s, avg(tb) as m by k | sort - s")
+        expr = unquote_plus(path)
+        self.assertIn("if(or(isNull(a),isNull(b)),0,add(coalesce(a,0),coalesce(b,0))) as tb", expr)
+        self.assertIn("if(or(isNull(a),isNull(b)),0,1) as tb_present", expr)
+        self.assertIn('fl="k,a,b"', expr)
+
+    def test_a_grouping_by_the_minute_of_a_date(self):
+        path, _ = ppl.request("source = T | eval m = minute(`@timestamp`) | stats count() as c by id, m | sort - c | head 10")
+        expr = unquote_plus(path)
+        self.assertIn("floor(mod(div(epoch(@timestamp),60000),60)) as m", expr)
+        self.assertIn('q="@timestamp:*"', expr)
+        self.assertIn('over="id,m"', expr)
+
+    def test_a_division_by_a_field_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | eval r = a / b | stats sum(r) as s by k | sort - s")
+
     def test_a_like_without_letters_is_a_sql_like(self):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE Code LIKE '%12_4%' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
                          sql("source = T | where like(Code, '%12_4%') | stats count() as c by SearchPhrase | sort - c | head 10"))

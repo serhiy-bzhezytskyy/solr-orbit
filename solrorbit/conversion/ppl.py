@@ -474,7 +474,7 @@ def _parse(query, integer_fields):
                 raise PplUntranslatable("an eval after stats has no form here")
             m = re.fullmatch(r"(\w+)\s*=\s*if\(\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", rest, re.S)
             if not m:
-                case = _parse_case(rest)
+                case = _parse_case(rest) or _parse_computed(rest)
                 if case is None:
                     raise PplUntranslatable("the PPL command 'eval %s' has no form here: only name = if(field <op> number, number, number) or "
                                             "name = case(field <op> number [and ...], 'label', ...)" % rest[:60])
@@ -694,6 +694,45 @@ def _parse_case(rest):
     return (m.group(1), _Case(arms)) if arms else None
 
 
+class _Computed:
+    """``eval name = a / 1000.0``, ``a + b`` or ``minute(t)``: a value computed per document in a streaming ``select``."""
+
+    def __init__(self, fields, expression, is_key):
+        self.fields, self.expression, self.is_key = fields, expression, is_key
+
+    @property
+    def present(self):
+        """1 for a document that has every field, 0 for one that does not: PPL's value is null there."""
+        missing = ["isNull(%s)" % f for f in self.fields]
+        return "if(%s,0,1)" % (missing[0] if len(missing) == 1 else "or(%s)" % ",".join(missing))
+
+
+_EVAL_FIELD = r"(`[^`]+`|[A-Za-z_@][\w.@]*)"
+_OPERATORS = {"+": "add", "-": "sub", "*": "mult", "/": "div"}
+
+
+def _parse_computed(rest):
+    """(name, _Computed) of an ``eval`` of one arithmetic operation or of ``minute()``, or None."""
+    m = re.fullmatch(r"(\w+)\s*=\s*minute\(\s*%s\s*\)" % _EVAL_FIELD, rest.strip())
+    if m:
+        field = normalize_field_name(_plain_name(m.group(2)))
+        return m.group(1), _Computed([field], "floor(mod(div(epoch(%s),60000),60))" % field, True)
+    m = re.fullmatch(r"(\w+)\s*=\s*%s\s*([-+*/])\s*(?:%s|(\d+(?:\.\d+)?))" % (_EVAL_FIELD, _EVAL_FIELD), rest.strip())
+    if not m:
+        return None
+    left, op, right, number = m.group(2), m.group(3), m.group(4), m.group(5)
+    fields = [normalize_field_name(_plain_name(f)) for f in (left, right) if f]
+    if op == "/" and (right or not float(number)):
+        return None  # a zero or missing divisor gives null in PPL and fails the whole request here
+    computed = _Computed(list(dict.fromkeys(fields)), None, False)
+    # if() evaluates both of its branches, and div() of a missing value fails the request
+    value = "%s(coalesce(%s,0),%s)" % (_OPERATORS[op], fields[0], "coalesce(%s,0)" % fields[-1] if right else number)
+    missing = ["isNull(%s)" % f for f in computed.fields]
+    # sum() skips a null, so a document without a field adds nothing
+    computed.expression = "if(%s,0,%s)" % (missing[0] if len(missing) == 1 else "or(%s)" % ",".join(missing), value)
+    return m.group(1), computed
+
+
 _EVAL_FUNCTIONS = {">=": "gteq", ">": "gt", "<=": "lteq", "<": "lt", "=": "eq"}
 
 
@@ -709,12 +748,18 @@ def _case_expression(name, case):
 
 
 def _eval_expression(name, spec):
+    if isinstance(spec, _Computed):
+        return "%s as %s" % (spec.expression, name)
     if isinstance(spec, _Case):
         return _case_expression(name, spec)
     field, op, number, yes, no = spec
+    # a comparison with a missing value fails the request, and if() evaluates it whatever the outer test says; PPL takes the else value
+    value = "coalesce(%s,%s)" % (field, number)
     if op == "!=":
-        return "if(eq(%s,%s),%s,%s) as %s" % (field, number, no, yes, name)
-    return "if(%s(%s,%s),%s,%s) as %s" % (_EVAL_FUNCTIONS[op], field, number, yes, no, name)
+        test = "if(eq(%s,%s),%s,%s)" % (value, number, no, yes)
+    else:
+        test = "if(%s(%s,%s),%s,%s)" % (_EVAL_FUNCTIONS[op], value, number, yes, no)
+    return "if(isNull(%s),%s,%s) as %s" % (field, no, test, name)
 
 
 def _facet(q, keys, aggs, sort_names, limit, spans, evals):
@@ -793,7 +838,10 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     spans = {g.name: g for g in group if isinstance(g, _Span)}
     keys = [g.name if isinstance(g, _Span) else normalize_field_name(_plain_name(g)) for g in group]
     case_keys = [k for k in keys if isinstance(evals.get(k), _Case)]
-    case_fields = list(dict.fromkeys(f for k in case_keys for f in evals[k].fields))
+    computed_keys = [k for k in keys if isinstance(evals.get(k), _Computed)]
+    if any(not evals[k].is_key for k in computed_keys) or any(k in evals and k not in case_keys + computed_keys for k in keys):
+        raise PplUntranslatable("a grouping by this eval has no streaming form here")
+    case_fields = list(dict.fromkeys(f for k in case_keys + computed_keys for f in evals[k].fields))
     sort_names = [(normalize_field_name(_plain_name(n)), desc) for n, desc in sort]
     n = limit if limit is not None else 100000
     if spans:
@@ -831,18 +879,19 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         mean = re.fullmatch(r"AVG\(CAST\((.+) AS DOUBLE\)\)|AVG\((`?[^`()]+`?)\)", expr)
         if mean:
             field = normalize_field_name(_plain_name(mean.group(1) or mean.group(2)))
-            if field in evals or field in date_fields:
+            computed = evals.get(field) if isinstance(evals.get(field), _Computed) and not evals[field].is_key else None
+            if (field in evals and computed is None) or field in date_fields:
                 raise PplUntranslatable("an average of an eval or of a date field has no streaming form here")
             # the rollup's avg divides by every document of the group, PPL's by those that have the field
             value, count = field + "_value", field + "_present"
-            present.append("coalesce(%s,0) as %s" % (field, value))
-            present.append("if(isNull(%s),0,1) as %s" % (field, count))
+            present.append("%s as %s" % (computed.expression if computed else "coalesce(%s,0)" % field, value))
+            present.append("%s as %s" % (computed.present if computed else "if(isNull(%s),0,1)" % field, count))
             column = alias or "avg_%s" % field
             # if() evaluates both of its branches, so the division itself must not see a zero
             averages[column] = "if(gt(sum(%s),0),div(sum(%s),if(gt(sum(%s),0),sum(%s),1)),\"null\") as %s" % (count, value, count, count, column)
             metrics.extend(["sum(%s)" % value, "sum(%s)" % count])
             names[alias or "avg(%s)" % field] = column
-            metric_fields.append(field)
+            metric_fields.extend(computed.fields if computed else [field])
             continue
         m = re.fullmatch(r"(COUNT|SUM|MIN|MAX)\((\*|`?[^`()]+`?)\)", expr)
         if not m:
@@ -851,6 +900,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         if arg in evals:
             if isinstance(evals[arg], _Case):
                 raise PplUntranslatable("an aggregate of a case() has no streaming form here")
+            if isinstance(evals[arg], _Computed) and (evals[arg].is_key or m.group(1) != "SUM"):
+                raise PplUntranslatable("%s of this eval has no streaming form here" % m.group(1).lower())
             if m.group(1) not in ("SUM", "MIN", "MAX"):
                 raise PplUntranslatable("%s of an eval has no streaming form here" % m.group(1).lower())
             used_evals[arg] = evals[arg]
@@ -892,16 +943,16 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     if sort and not order_parts:
         raise PplUntranslatable("the sort is on numeric group keys only, which a streaming sort cannot take")
     order = ",".join(order_parts)
-    real = [k for k in keys if k not in spans and k not in case_keys]
+    real = [k for k in keys if k not in spans and k not in case_keys + computed_keys]
     first = real[0] if real else next(iter(spans.values())).field if spans else case_fields[0]
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
-        _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [v[0] for v in used_evals.values()])),
+        _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])])),
         _stream_quoted("%s asc" % first))
-    if epochs or spans or used_evals or case_keys or present:
+    if epochs or spans or used_evals or case_keys or computed_keys or present:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
                                                          + [_eval_expression(n, v) for n, v in used_evals.items()]
-                                                         + [_eval_expression(k, evals[k]) for k in case_keys]
+                                                         + [_eval_expression(k, evals[k]) for k in case_keys + computed_keys]
                                                          + list(dict.fromkeys(present))
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
