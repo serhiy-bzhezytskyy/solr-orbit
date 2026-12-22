@@ -168,6 +168,9 @@ class _Conditions:
     def _null(self, field, is_null):
         return "%s IS %sNULL" % (field, "" if is_null else "NOT ")
 
+    def _regex(self, field, pattern):
+        raise PplNeedsStream("regex_match() has no form in Solr's SQL: a streaming search reads it as a Lucene regular expression")
+
     def _query_string(self, fields, text):
         raise PplNeedsStream("query_string has no form in Solr's SQL: it is a Lucene query")
 
@@ -234,6 +237,15 @@ class _Conditions:
             if kind != "str" or self._take() != ("op", ")"):
                 raise PplUntranslatable("query_string() takes a list of fields and a query string")
             return self._query_string(fields, text[1:-1])
+        if self._peek() == ("id", "regex_match") and self._peek(1) == ("op", "("):
+            self._take(), self._take()
+            field, _ = self._operand()
+            if self._take() != ("op", ","):
+                raise PplUntranslatable("regex_match() takes a field and a pattern")
+            kind, pattern = self._take()
+            if kind != "str" or self._take() != ("op", ")"):
+                raise PplUntranslatable("regex_match() takes a field and a pattern written as a string")
+            return self._regex(field, pattern[1:-1])
         if self._peek() == ("id", "like") and self._peek(1) == ("op", "("):
             self._take(), self._take()
             field, _ = self._operand()
@@ -272,6 +284,49 @@ def _quoted(value):
 def _stream_quoted(value):
     """A quoted parameter of a streaming expression: its parser turns ``\\"`` into a quote and leaves every other backslash alone."""
     return '"%s"' % value.replace('"', '\\"')
+
+
+def _lucene_regex(pattern):
+    """A Lucene regular expression for a ``regex_match`` pattern, which finds a match anywhere in the value while Lucene matches the whole
+    value and has no anchors. ``^`` at the start, ``$`` at the end and a last group of the form ``(x|$)`` are read; anything else that
+    means something different in Lucene is refused."""
+    refused = PplUntranslatable("the regular expression '%s' has no form here" % pattern[:60])
+    body, start, end = pattern, ".*", ".*"
+    if body.startswith("^"):
+        body, start = body[1:], ""
+    if body.endswith("|$)") and "(" in body:
+        opening = body.rindex("(")
+        last = body[opening + 1:-3]
+        if len(_split_top(last, "|")) > 1:
+            last = "(%s)" % last
+        body, end = "%s(%s.*)?" % (body[:opening], last), ""
+    elif body.endswith("$") and not body.endswith("\\$"):
+        body, end = body[:-1], ""
+    in_class, out, i = False, [], 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 >= len(body) or body[i + 1].isalnum():
+                raise refused  # \d, \w, \b: classes and boundaries Lucene does not read
+            out.append(body[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+            if body[i + 1:i + 2] == "^":
+                out.append("[^")
+                i += 2
+                continue
+        elif ch in '^$"@&<>#~' or body[i:i + 2] == "(?":
+            raise refused
+        out.append("\\/" if ch == "/" else ch)
+        i += 1
+    inner = "".join(out)
+    if len(_split_top(inner, "|")) > 1:
+        inner = "(%s)" % inner
+    return start + inner + end
 
 
 def _regex_of_like(pattern):
@@ -323,6 +378,9 @@ class _LuceneConditions(_Conditions):
 
     def _like(self, field, pattern):
         return "%s:/%s/" % (field, _regex_of_like(pattern))
+
+    def _regex(self, field, pattern):
+        return "%s:/%s/" % (field, _lucene_regex(pattern))
 
     def _null(self, field, is_null):
         return "(*:* -%s:*)" % field if is_null else "%s:*" % field
@@ -447,6 +505,11 @@ def _parse(query, integer_fields):
                 if fn in ("percentile", "percentile_approx", "perc") and pm:
                     aggs.append([fn, "PERCENTILE(%s, %s)" % (_column(pm.group(1)), pm.group(2)), alias])
                     continue
+                shift = re.fullmatch(r"(`[^`]+`|[A-Za-z_@][\w.@]*)\s*([+-])\s*(\d+)", arg)
+                if fn == "sum" and shift:
+                    number = int(shift.group(3)) * (-1 if shift.group(2) == "-" else 1)
+                    aggs.append([fn, "SUM_SHIFTED(%s, %d)" % (_column(shift.group(1)), number), alias])
+                    continue
                 if not re.fullmatch(r"`[^`]+`|[A-Za-z_@][\w.@]*|\*|", arg):
                     raise PplUntranslatable("the aggregate '%s' takes an expression, not a field" % item.strip())
                 col = _column(arg) if arg and arg != "*" else None
@@ -518,6 +581,8 @@ def to_sql(query, integer_fields=()):
         raise PplNeedsStream("a group key span() has no form in Solr's SQL, which has no date truncation")
     if evals:
         raise PplNeedsStream("an eval has no form in Solr's SQL here")
+    if any(expr.startswith("SUM_SHIFTED(") for _, expr, _ in aggs or []):
+        raise PplNeedsStream("a sum of a field plus a number has no form in Solr's SQL here")
     if any(expr.startswith("PERCENTILE(") for _, expr, _ in (aggs or [])):
         raise PplNeedsStream("a percentile has no form in Solr's SQL")
     aliases = {}
@@ -690,6 +755,24 @@ def _facet(q, keys, aggs, sort_names, limit, spans, evals):
         _stream_quoted(q), _stream_quoted(",".join(keys)), _stream_quoted(",".join(order)), limit if limit is not None else -1, ", ".join(metrics))
 
 
+def _shifted_sums(q, aggs, evals, date_fields, sort, limit):
+    """``sum(f + 1) as a, sum(f + 2) as b`` as ``sum(f)`` and ``count(*)`` over the documents that have the field: the sum of ``f + n`` is
+    the sum of ``f`` plus ``n`` for each of them. Only sums of one field are read, since the query is narrowed to it."""
+    parts = [re.fullmatch(r"SUM_SHIFTED\((.+), (-?\d+)\)|SUM\((.+)\)", expr) for _, expr, _ in aggs]
+    if not all(parts) or sort or limit is not None or not all(alias for _, _, alias in aggs):
+        raise PplUntranslatable("sums of a field plus a number are read only when every aggregate is a named sum of the same field")
+    fields = {normalize_field_name(_plain_name(m.group(1) or m.group(3))) for m in parts}
+    field = fields.pop()
+    if fields or field in evals or field in date_fields:
+        raise PplUntranslatable("sums of a field plus a number are read only when every aggregate is a sum of the same field")
+    has = "%s:*" % field
+    q = "(%s) AND %s" % (q, has) if q != "*:*" else has
+    total = "sum(%s)" % field
+    columns = ["%s as %s" % (total if not m.group(2) or m.group(2) == "0" else "add(%s,mult(%s,count(*)))" % (total, m.group(2)), alias)
+               for m, (_, _, alias) in zip(parts, aggs)]
+    return "select(stats(JJ_COLLECTION, q=%s, %s, count(*)), %s)" % (_stream_quoted(q), total, ", ".join(columns))
+
+
 def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     """(streaming expression, collection, jinja, sort keys left out) for *query*, ``JJ_COLLECTION`` standing for the collection, or raise
     PplUntranslatable.
@@ -727,6 +810,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         order = ",".join("%s %s" % (name, "desc" if desc else "asc") for name, desc in sort_names)
         inner = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_stream_quoted(q), _stream_quoted(_fl(wanted + [s for s, _ in sort_names])), _stream_quoted(order))
         return "top(n=%d, %s, sort=%s)" % (n, inner, _stream_quoted(order)), collection, jinja, []
+    if not group and any(expr.startswith("SUM_SHIFTED(") for _, expr, _ in aggs):
+        return _shifted_sums(q, aggs, evals, date_fields, sort, limit), collection, jinja, []
     if not group:
         metrics = []
         for _, expr, _ in aggs:
@@ -741,7 +826,24 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     if any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ")) for _, expr, _ in aggs):
         return _facet(q, keys, aggs, sort_names, limit, spans, evals), collection, jinja, []
     metrics, names, metric_fields, epochs, used_evals = [], {}, [], {}, {}
+    present, averages = [], {}
     for fn, expr, alias in aggs:
+        mean = re.fullmatch(r"AVG\(CAST\((.+) AS DOUBLE\)\)|AVG\((`?[^`()]+`?)\)", expr)
+        if mean:
+            field = normalize_field_name(_plain_name(mean.group(1) or mean.group(2)))
+            if field in evals or field in date_fields:
+                raise PplUntranslatable("an average of an eval or of a date field has no streaming form here")
+            # the rollup's avg divides by every document of the group, PPL's by those that have the field
+            value, count = field + "_value", field + "_present"
+            present.append("coalesce(%s,0) as %s" % (field, value))
+            present.append("if(isNull(%s),0,1) as %s" % (field, count))
+            column = alias or "avg_%s" % field
+            # if() evaluates both of its branches, so the division itself must not see a zero
+            averages[column] = "if(gt(sum(%s),0),div(sum(%s),if(gt(sum(%s),0),sum(%s),1)),\"null\") as %s" % (count, value, count, count, column)
+            metrics.extend(["sum(%s)" % value, "sum(%s)" % count])
+            names[alias or "avg(%s)" % field] = column
+            metric_fields.append(field)
+            continue
         m = re.fullmatch(r"(COUNT|SUM|MIN|MAX)\((\*|`?[^`()]+`?)\)", expr)
         if not m:
             raise PplUntranslatable("the aggregate %s has no streaming metric here" % expr)
@@ -766,6 +868,16 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         names[(alias or ("count()" if fn == "count" else metric))] = metric
         if arg != "*":
             metric_fields.append(arg)
+    columns = {}
+    if averages:
+        # the averages need a select after the rollup, which reads a bare count(*) or sum(f) as a function call: every metric gets a name
+        helpers = {"sum(%s)" % name.rsplit(" ", 1)[1] for name in present}
+        given = {metric: name for name, metric in names.items() if metric not in averages}
+        for metric in dict.fromkeys(metrics):
+            if metric not in helpers:
+                label = given.get(metric, metric)
+                columns[metric] = label if re.fullmatch(r"\w+", label) else re.sub(r"\W+", "_", metric).strip("_")
+        names = {name: columns.get(metric, metric) for name, metric in names.items()}
     order_parts, left_out = [], []
     for name, desc in sort_names:
         target = names.get(name)
@@ -785,14 +897,17 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
         _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [v[0] for v in used_evals.values()])),
         _stream_quoted("%s asc" % first))
-    if epochs or spans or used_evals or case_keys:
+    if epochs or spans or used_evals or case_keys or present:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
                                                          + [_eval_expression(n, v) for n, v in used_evals.items()]
                                                          + [_eval_expression(k, evals[k]) for k in case_keys]
+                                                         + list(dict.fromkeys(present))
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
-    rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys)), ", ".join(metrics))
+    rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys)), ", ".join(dict.fromkeys(metrics)))
+    if averages:
+        rolled = "select(%s, %s)" % (rolled, ", ".join(keys + ["%s as %s" % pair for pair in columns.items()] + list(averages.values())))
     if order:
         rolled = "sort(%s, by=%s)" % (rolled, _stream_quoted(order))
     if limit is None:

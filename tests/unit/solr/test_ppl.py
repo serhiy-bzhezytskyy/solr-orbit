@@ -55,6 +55,30 @@ class TestPplToSql(unittest.TestCase):
         self.assertIn("URL:/.*\\.[aA]\\-[bB].*/", unquote_plus(path))
         self.assertNotIn("\\\\", unquote_plus(path))
 
+    def test_regex_match_is_a_lucene_regular_expression_over_the_whole_value(self):
+        path, _ = ppl.request("source = T | where regex_match(url_path, '[.](env|git|php)([.]|$)') | stats count() as c")
+        self.assertIn('stats(', unquote_plus(path))
+        self.assertIn("url_path:/.*[.](env|git|php)([.].*)?/", unquote_plus(path))
+
+    def test_a_regex_match_that_means_something_else_in_lucene_is_refused(self):
+        for pattern in ("\\d+", "a^b", "(?i)x", "a@b"):
+            with self.assertRaises(ppl.PplUntranslatable):
+                ppl.request("source = T | where regex_match(f, '%s') | stats count() as c" % pattern)
+
+    def test_sums_of_a_field_plus_a_number_are_one_sum_and_a_count(self):
+        path, _ = ppl.request("source = T | stats sum(b) as s0, sum(b + 2) as s2, sum(b - 3) as s3")
+        expr = unquote_plus(path)
+        self.assertIn('q="b:*", sum(b), count(*)', expr)
+        self.assertIn("sum(b) as s0, add(sum(b),mult(2,count(*))) as s2, add(sum(b),mult(-3,count(*))) as s3", expr)
+
+    def test_an_average_in_a_rollup_divides_by_the_documents_that_have_the_field(self):
+        path, _ = ppl.request("source = T | eval r = if(s >= 400, 1, 0) | stats count() as c, sum(r) as sr, avg(b) as ab by t, ip "
+                              "| sort - c | head 10")
+        expr = unquote_plus(path)
+        self.assertIn("coalesce(b,0) as b_value, if(isNull(b),0,1) as b_present", expr)
+        self.assertIn('div(sum(b_value),if(gt(sum(b_present),0),sum(b_present),1)),"null") as ab', expr)
+        self.assertNotIn("avg(", expr)
+
     def test_a_like_without_letters_is_a_sql_like(self):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE Code LIKE '%12_4%' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
                          sql("source = T | where like(Code, '%12_4%') | stats count() as c by SearchPhrase | sort - c | head 10"))
