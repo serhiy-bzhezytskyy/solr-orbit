@@ -7090,6 +7090,56 @@ class TestPplProcedureDescriptionsInSolrWords(unittest.TestCase):
         self.assertIn("written as Solr requests", text)
 
 
+class TestOsbNamedSolrOrbitInCopiedPython(unittest.TestCase):
+    """A copied Python file says Solr Orbit where its comments and docstrings said OSB; its code is not touched."""
+
+    SOURCE = ('"""Load shapes for one OSB task."""\n'
+              'OSB = "OSB"\n'
+              'OSB_HOME = 1\n'
+              '\n'
+              'class S:\n'
+              '    """OSB hands no index to a scheduler."""\n'
+              '    def f(self):\n'
+              '        # OSB injects the parameter source here\n'
+              '        label = "OSB"  # OSB, the old name\n'
+              '        return label\n')
+
+    def _copy(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "a.py"), os.path.join(tmp, "b.py")
+            with open(src, "w") as f:
+                f.write(text)
+            convert_module._copy_python_with_licence(src, dst)
+            with open(dst) as f:
+                return f.read()
+
+    def test_comments_and_docstrings_are_renamed(self):
+        out = self._copy(self.SOURCE)
+        self.assertIn('"""Load shapes for one Solr Orbit task."""', out)
+        self.assertIn('"""Solr Orbit hands no index to a scheduler."""', out)
+        self.assertIn("# Solr Orbit injects the parameter source here", out)
+        self.assertIn("# Solr Orbit, the old name", out)
+
+    def test_code_is_not_touched(self):
+        out = self._copy(self.SOURCE)
+        self.assertIn('OSB = "OSB"', out)
+        self.assertIn("OSB_HOME = 1", out)
+        self.assertIn('label = "OSB"', out)
+
+    def test_a_file_with_a_licence_header_is_renamed_too_and_a_file_with_nothing_to_rename_is_left_to_the_plain_copy(self):
+        licensed = "# Licensed to the Apache Software Foundation\n# OSB header note\nx = 1\n"
+        self.assertIn("# Solr Orbit header note", self._copy(licensed))
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = os.path.join(tmp, "a.py"), os.path.join(tmp, "b.py")
+            with open(src, "w") as f:
+                f.write("# Licensed to the Apache Software Foundation\nx = 1\n")
+            self.assertFalse(convert_module._copy_python_with_licence(src, dst))
+
+    def test_a_file_that_does_not_parse_is_copied_as_it_was(self):
+        broken = "def f(:\n    # OSB\n"
+        self.assertEqual(broken, convert_module._name_solr_orbit_in_python(broken))
+
+
 class TestModelUploadFollowsTheCollectionName(unittest.TestCase):
     """The upload of the embedding model and the reload after it name the collection: with collection_name set they must name the same one."""
 

@@ -37,11 +37,13 @@ import ast
 import base64
 import struct
 import fnmatch
+import io
 import json
 import logging
 import os
 import re
 import shutil
+import tokenize
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 
@@ -4821,18 +4823,61 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
                     logger.warning("Could not copy '%s': %s", src_path, exc)
 
 
+_OSB_WORD = re.compile(r"\bOSB\b")
+
+
+def _name_solr_orbit_in_python(text: str) -> str:
+    """Write ``Solr Orbit`` where a comment or a docstring of a copied Python file says ``OSB``.
+
+    Only comments and docstrings: a name in code (a variable, a constant, a string a run compares) is the file's own, and changing it
+    would change what the file does. A file that cannot be parsed is returned as it was.
+    """
+    try:
+        tree = ast.parse(text)
+        comments = [(tok.start, tok.end) for tok in tokenize.generate_tokens(io.StringIO(text).readline) if tok.type == tokenize.COMMENT]
+    except (SyntaxError, ValueError, tokenize.TokenError):
+        return text
+    spans = list(comments)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                spans.append(((first.lineno, first.col_offset), (first.end_lineno, first.end_col_offset)))
+    lines = text.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    pieces, position = [], 0
+    for (srow, scol), (erow, ecol) in sorted(set(spans)):
+        start, end = offsets[srow - 1] + scol, offsets[erow - 1] + ecol
+        if start < position:
+            continue
+        pieces.append(text[position:start])
+        pieces.append(_OSB_WORD.sub("Solr Orbit", text[start:end]))
+        position = end
+    pieces.append(text[position:])
+    return "".join(pieces)
+
+
 def _copy_python_with_licence(src_path: str, dst_path: str) -> bool:
-    """Copy a Python file that carries no licence header with the Apache header in front of it, as the workloads repository requires of
-    every source file. A file that has a header of its own (a ``Licensed to`` or ``SPDX-License-Identifier`` line near its top) is left to
-    the plain copy. Returns True when it wrote the file."""
+    """Copy a Python file with ``OSB`` in its comments and docstrings written as ``Solr Orbit``, and, when it carries no licence header, with
+    the Apache header in front of it, as the workloads repository requires of every source file. A file that has a header of its own (a
+    ``Licensed to`` or ``SPDX-License-Identifier`` line near its top) and nothing to rename is left to the plain copy. Returns True when it
+    wrote the file."""
     try:
         with open(src_path, encoding="utf-8") as f:
-            text = f.read()
+            original = f.read()
     except (OSError, UnicodeDecodeError):
         return False
+    text = _name_solr_orbit_in_python(original)
     head = "\n".join(text.splitlines()[:40])
     if "Licensed to" in head or "SPDX-License-Identifier" in head:
-        return False
+        if text == original:
+            return False
+        with open(dst_path, "w", encoding="utf-8") as f:
+            f.write(text)
+        shutil.copystat(src_path, dst_path)
+        return True
     lines = text.splitlines(keepends=True)
     shebang = lines[0] if lines and lines[0].startswith("#!") else ""
     body = "".join(lines[1:]) if shebang else text
