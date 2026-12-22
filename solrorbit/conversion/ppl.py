@@ -37,6 +37,7 @@ Conventions that Solr's SQL needs and PPL does not have:
 """
 
 import re
+from datetime import datetime, timezone
 from urllib.parse import quote_plus
 
 from .field import normalize_field_name
@@ -960,8 +961,28 @@ def _derived(text, columns):
 _GAP_UNITS = (("DAY", 86400000), ("HOUR", 3600000), ("MINUTE", 60000), ("SECOND", 1000))
 
 
-def _timeseries(q, span, aggs, sort_names, limit, evals):
-    """Percentiles by a time span as a ``timeseries`` expression. Its window is not in the query: ``JJ_START`` and ``JJ_END`` stand for
+def _count_window(q, span, windowed):
+    """The ``start`` and ``end`` of a ``timeseries`` that counts what *q* matches by *span*, or None where rows could fall outside it.
+
+    A range with both ends in the query gives them: the start is put on a multiple of the span, as PPL's buckets are. With no range on
+    the field, the window parameters of the workload stand for the data, if it has them (*windowed*)."""
+    field = re.escape(span.field)
+    if span.millis % 1000 or " OR " in q or "-" + span.field + ":" in q:
+        return None
+    lower = re.findall(r"(?<![\w.@])%s:[\[{](\d{4}-[\d:T.-]+Z) TO \*\]" % field, q)
+    upper = re.findall(r"(?<![\w.@])%s:\[\* TO (\d{4}-[\d:T.-]+Z)[\]}]" % field, q)
+    if len(lower) == 1 and len(upper) == 1:
+        millis = int(datetime.fromisoformat(lower[0].replace("Z", "+00:00")).timestamp() * 1000)
+        first = datetime.fromtimestamp((millis - millis % span.millis) / 1000, timezone.utc)
+        return first.strftime("%Y-%m-%dT%H:%M:%SZ"), upper[0]
+    # /DAY is a multiple of the span only for a span that divides a day
+    if not lower and not upper and windowed and 86400000 % span.millis == 0:
+        return "JJ_START/DAY", "JJ_END"
+    return None
+
+
+def _timeseries(q, span, aggs, sort_names, limit, evals, window=("JJ_START/DAY", "JJ_END")):
+    """Metrics by a time span as a ``timeseries`` expression. *window* is its ``start`` and ``end``; ``JJ_START`` and ``JJ_END`` stand for
     the workload parameters. Intervals with no documents are dropped, as PPL returns none."""
     if evals:
         raise PplUntranslatable("a percentile next to an eval has no form here")
@@ -985,8 +1006,8 @@ def _timeseries(q, span, aggs, sort_names, limit, evals):
     descending = bool(sort_names) and sort_names[0][1]
     if "count(*)" not in metrics:
         metrics.append("count(*)")
-    series = ('timeseries(JJ_COLLECTION, q=%s, field=%s, start="JJ_START/DAY", end="JJ_END", gap="+%d%s", format="yyyy-MM-dd HH:mm:ss", %s)'
-              % (_stream_quoted(q), _stream_quoted(span.field), span.millis // unit[1], unit[0], ", ".join(metrics)))
+    series = ('timeseries(JJ_COLLECTION, q=%s, field=%s, start="%s", end="%s", gap="+%d%s", format="yyyy-MM-dd HH:mm:ss", %s)'
+              % (_stream_quoted(q), _stream_quoted(span.field), window[0], window[1], span.millis // unit[1], unit[0], ", ".join(metrics)))
     kept = "having(%s, gt(count(*),0))" % series
     by = _stream_quoted("%s %s" % (span.field, "desc" if descending else "asc"))
     if limit is not None:
@@ -1002,7 +1023,7 @@ def _timechart(stage):
     return "stats count() by span(`@timestamp`, %s), %s" % (m.group(1), m.group(2))
 
 
-def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
+def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), windowed=False):
     """(streaming expression, collection, jinja, sort keys left out) for *query*, ``JJ_COLLECTION`` standing for the collection, or raise
     PplUntranslatable.
 
@@ -1084,6 +1105,14 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         if len(spans) == 1 and len(keys) == 1:
             return _timeseries(q, next(iter(spans.values())), aggs, sort_names, limit, evals), collection, jinja, []
         return _facet(q, keys, aggs, sort_names, limit, spans, evals), collection, jinja, []
+    # a count by a time span alone is what a range facet computes: Solr counts where the documents are and none are exported
+    if (len(spans) == 1 and len(keys) == 1 and not evals and not having and not after
+            and all(expr == "COUNT(*)" for _, expr, _ in aggs)
+            and all(name in (keys[0], next(iter(spans.values())).field) for name, _ in sort_names) and (limit is None or sort_names)):
+        span = next(iter(spans.values()))
+        window = _count_window(q, span, windowed)
+        if window:
+            return _timeseries(q, span, aggs, sort_names, limit, evals, window), collection, jinja, []
     metrics, names, metric_fields, epochs, used_evals = [], {}, [], {}, {}
     present, averages = [], {}
     for fn, expr, alias in aggs:
@@ -1277,14 +1306,16 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=(), windo
                 collection = _collection_text(collection, jinja)
                 path = "/solr/%s/select?%s&fl=*" % (collection, "&".join("%s=%s" % (k, quote_plus(v)) for k, v in params))
                 return path, "Written for Solr's select handler, which returns the stored fields as PPL's selection of every field does."
-            expr, collection, jinja, left_out = to_stream(query, integer_fields, numeric_fields, date_fields)
+            expr, collection, jinja, left_out = to_stream(query, integer_fields, numeric_fields, date_fields,
+                                                          windowed="REPLACE_WITH" not in window[0] + window[1])
         except PplUntranslatable as exc:
             raise PplUntranslatable("%s; a streaming expression was tried too and refused: %s" % (sql_refusal, exc))
         collection = _collection_text(collection, jinja)
         path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
         path = path.replace("JJ_START", window[0]).replace("JJ_END", window[1])
-        note = ("Written as a streaming expression over /export, since Solr's SQL cannot run this statement (%s). The columns are named after "
-                "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL." % sql_refusal)
+        note = ("Written as a streaming expression%s, since Solr's SQL cannot run this statement (%s). The columns are named after "
+                "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL."
+                % ("" if "timeseries(" in expr else " over /export", sql_refusal))
         if "per(" in expr:
             note += (" A percentile is Solr's t-digest estimate: on a group of a few hundred values at p99 it can lie far from OpenSearch's, "
                      "which returned the exact nearest-rank value there (0.262 against Solr's 1.36 on a group of 182).")

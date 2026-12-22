@@ -129,6 +129,31 @@ class TestPplToSql(unittest.TestCase):
         self.assertIn('gap="+5MINUTE"', expr)
         self.assertIn('per(x,99), count(*)), gt(count(*),0)), by="@timestamp desc")', expr)
 
+    def _counted(self, query, window=("{{ date_range_start | default('a') }}", "{{ date_range_end | default('b') }}")):
+        path, _ = ppl.request(query, set(), {"@timestamp"}, {"@timestamp"}, window)
+        return unquote_plus(path)
+
+    def test_a_count_by_a_time_span_is_a_timeseries_over_the_range_of_the_query(self):
+        expr = self._counted("source = T | where `@timestamp` >= '2022-12-30 05:00:00' and `@timestamp` < '2023-01-07 12:00:00' "
+                             "| stats count() by span(`@timestamp`, 1d)")
+        self.assertIn('start="2022-12-30T00:00:00Z", end="2023-01-07T12:00:00Z", gap="+1DAY"', expr)
+        self.assertIn('count(*)), gt(count(*),0))', expr)
+        self.assertNotIn("/export", expr)
+
+    def test_a_count_by_a_time_span_without_a_range_takes_the_window_of_the_workload(self):
+        expr = self._counted("source = T | stats count() by span(`@timestamp`, 1h)")
+        self.assertIn('''start="{{ date_range_start | default('a') }}/DAY", end="{{ date_range_end | default('b') }}", gap="+1HOUR"''', expr)
+
+    def test_a_count_by_a_time_span_reads_the_documents_where_a_timeseries_could_leave_rows_out(self):
+        # no known window, one bound only, or a choice between conditions: the window of the data is not known
+        for query, window in (("stats count() by span(`@timestamp`, 1h)", ("REPLACE_WITH_START", "REPLACE_WITH_END")),
+                              ("where `@timestamp` >= '2023-01-01 00:00:00' | stats count() by span(`@timestamp`, 1h)", None),
+                              ("where code = 1 or `@timestamp` >= '2023-01-01 00:00:00' and `@timestamp` < '2023-01-02 00:00:00' "
+                               "| stats count() by span(`@timestamp`, 1h)", None),
+                              ("stats count() by span(`@timestamp`, 7h)", None)):
+            expr = self._counted("source = T | " + query, window) if window else self._counted("source = T | " + query)
+            self.assertNotIn("timeseries(", expr, query)
+
     def test_a_timechart_is_a_grouping_by_the_span_and_the_field(self):
         path, _ = ppl.request("source = T | timechart span=1h count() by code")
         self.assertIn('over="span,code"', unquote_plus(path))
