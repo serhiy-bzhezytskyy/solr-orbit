@@ -4461,6 +4461,43 @@ class TestConvertingIntoAnExistingFolder(unittest.TestCase):
         self.assertEqual([0o755, 0o755], [os.stat(folder).st_mode & 0o777 for folder in (top, out)])
 
 
+class TestTermsOrderedByTheLastDocument(unittest.TestCase):
+    """A terms aggregation whose buckets are ordered by a metric of the last document of each."""
+
+    BODY = {"size": 0, "query": {"range": {"station.elevation": {"gt": 1000}}},
+            "aggs": {"station": {"terms": {"field": "station.id", "size": 10, "order": {"last_temp.TMAX": "desc"}},
+                                 "aggs": {"last_temp": {"top_metrics": {"sort": {"date": "desc"}, "metrics": {"field": "TMAX"}}}}}}}
+
+    def _convert(self, change=None):
+        from solrorbit.conversion import workload_converter as wc
+        body = json.loads(json.dumps(self.BODY))
+        if change:
+            change(body["aggs"]["station"])
+        wc._setup["collection"] = "w"
+        try:
+            return wc._top_by_last_document(body)
+        finally:
+            wc._setup["collection"] = None
+
+    def test_the_last_document_of_each_key_is_kept_and_the_keys_are_ordered_by_its_metric(self):
+        from urllib.parse import unquote_plus
+        path = self._convert()
+        self.assertTrue(path.startswith("/solr/{{collection_name | default('w')}}/stream?expr="))
+        self.assertEqual("top(n=10, unique(search({{collection_name | default('w')}}, "
+                         'q="(station_elevation:{1000 TO *]) AND station_id:* AND date:*", fl="station_id,date,TMAX", '
+                         'sort="station_id asc,date desc", qt="/export"), over="station_id"), sort="TMAX desc")',
+                         unquote_plus(path.split("expr=")[1]))
+
+    def test_what_was_not_checked_is_not_translated(self):
+        for change in (lambda agg: agg["terms"].update(order={"last_temp.TMAX": "asc"}),
+                       lambda agg: agg["terms"].update(order={"_count": "desc"}),
+                       lambda agg: agg["terms"].update(min_doc_count=2),
+                       lambda agg: agg["aggs"].update(high={"max": {"field": "TMAX"}}),
+                       lambda agg: agg["aggs"]["last_temp"]["top_metrics"].update(size=3),
+                       lambda agg: agg["aggs"]["last_temp"]["top_metrics"].update(sort={"date": "asc"})):
+            self.assertIsNone(self._convert(change))
+
+
 class TestIndexSort(unittest.TestCase):
     SCHEMA = ('<schema name="w" version="1.6">\n'
               '  <fieldType name="pdate" class="solr.DatePointField" docValues="true" />\n'
@@ -5823,7 +5860,7 @@ class TestLastDocumentOfABucket(unittest.TestCase):
 
     MAPPING = {"TMAX": {"type": "float"}, "date": {"type": "date"}, "station": {"properties": {"id": {"type": "keyword"}, "country": {"type": "keyword"}}}}
 
-    def _facets(self, last, terms_extra=None):
+    def _operation(self, last, terms_extra=None):
         terms = dict({"field": "station.id", "size": 10}, **(terms_extra or {}))
         op = {"name": "o", "operation-type": "search", "index": "w",
               "body": {"size": 0, "aggs": {"station": {"terms": terms, "aggs": {"last": last}}}}}
@@ -5836,7 +5873,11 @@ class TestLastDocumentOfABucket(unittest.TestCase):
         convert_opensearch_workload(src, dst)
         with open(os.path.join(dst, "workload.json")) as f:
             ops = {o["name"]: o for o in json.load(f)["operations"]}
-        return ops["o"]["body"]["facet"]["station"] if "o" in ops else None
+        return ops.get("o")
+
+    def _facets(self, last, terms_extra=None):
+        op = self._operation(last, terms_extra)
+        return op["body"]["facet"]["station"] if op else None
 
     def test_top_hits_of_one_is_a_terms_facet_on_the_unique_key_ordered_by_the_sort_field(self):
         facet = self._facets({"top_hits": {"size": 1, "sort": {"date": "desc"}, "docvalue_fields": ["TMAX"]}}, {"execution_hint": "map"})
@@ -5858,9 +5899,15 @@ class TestLastDocumentOfABucket(unittest.TestCase):
         self.assertIsNone(self._facets({"top_hits": {"size": 1, "sort": [{"date": "desc"}, {"TMAX": "desc"}]}}))
         self.assertIsNone(self._facets({"top_hits": {"size": 3, "sort": {"date": "desc"}}}))
 
-    def test_a_terms_ordered_by_a_sub_aggregation_is_left_out(self):
-        self.assertIsNone(self._facets({"top_metrics": {"sort": {"date": "desc"}, "metrics": {"field": "TMAX"}}},
-                                       {"order": {"last.TMAX": "desc"}}))
+    def test_a_terms_ordered_by_the_metric_of_the_last_document_is_a_streaming_expression(self):
+        op = self._operation({"top_metrics": {"sort": {"date": "desc"}, "metrics": {"field": "TMAX"}}}, {"order": {"last.TMAX": "desc"}})
+        self.assertEqual("raw-request", op["operation-type"])
+        self.assertIn("/stream?expr=top", op["path"])
+        self.assertNotIn("body", op)
+
+    def test_a_terms_ordered_ascending_by_that_metric_is_left_out(self):
+        self.assertIsNone(self._operation({"top_metrics": {"sort": {"date": "desc"}, "metrics": {"field": "TMAX"}}},
+                                          {"order": {"last.TMAX": "asc"}}))
 
     def test_collect_mode_is_dropped_and_an_unknown_execution_hint_is_left_out(self):
         facet = self._facets({"max": {"field": "TMAX"}}, {"collect_mode": "depth_first"})

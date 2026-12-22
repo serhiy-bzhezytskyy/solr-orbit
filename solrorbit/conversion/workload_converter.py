@@ -46,6 +46,7 @@ import shutil
 import tempfile
 import tokenize
 from datetime import datetime, timezone
+from urllib.parse import quote_plus
 from xml.sax.saxutils import escape
 
 from .detector import is_opensearch_workload
@@ -53,7 +54,7 @@ from .field import normalize_field_name
 from . import ppl
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
 from .ingest import GEOIP_CONFIGSET_SUFFIX, GEOIP_DATABASE_DEFAULT, GEOIP_DATABASE_PROPERTY, UnsupportedPipeline, handler_name, pipeline_chain, uses_geoip
-from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
+from .query import (GEO_POINT_LATLON_SUFFIX, _translate_query_node, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
@@ -3365,6 +3366,48 @@ def _without_doc_order(body: dict) -> dict:
     return dict(body, sort=kept) if kept else body
 
 
+def _top_by_last_document(body):
+    """
+    The request path for ``terms`` ordered by a ``top_metrics`` of the last document of each key, or None.
+
+    A JSON facet cannot order its buckets by a value taken from one document. A streaming expression can: sorted by key and then
+    newest first, ``unique`` keeps the last document of every key, and ``top`` orders those by the metric. Only the descending
+    order of one metric is written: where documents without the metric come in an ascending order was not checked.
+    """
+    collection = _setup["collection"]
+    aggs = body.get("aggs") or body.get("aggregations")
+    if not collection or set(body) - {"size", "query", "aggs", "aggregations"} or body.get("size") != 0 \
+            or not isinstance(aggs, dict) or len(aggs) != 1:
+        return None
+    (agg,), terms = aggs.values(), None
+    if not isinstance(agg, dict) or set(agg) - {"terms", "aggs", "aggregations"}:
+        return None
+    terms, inner = agg.get("terms"), agg.get("aggs") or agg.get("aggregations")
+    if not isinstance(terms, dict) or set(terms) != {"field", "size", "order"} or not isinstance(inner, dict) or len(inner) != 1:
+        return None
+    (name, sub), = inner.items()
+    metrics = sub.get("top_metrics") if isinstance(sub, dict) and set(sub) == {"top_metrics"} else None
+    if not isinstance(metrics, dict) or set(metrics) != {"sort", "metrics"} or not isinstance(metrics["sort"], dict) \
+            or list(metrics["sort"].values()) != ["desc"] or not isinstance(metrics["metrics"], dict) \
+            or set(metrics["metrics"]) != {"field"}:
+        return None
+    metric = metrics["metrics"]["field"]
+    if terms["order"] != {"%s.%s" % (name, metric): "desc"} or not isinstance(terms["size"], int):
+        return None
+    key, newest = normalize_field_name(terms["field"]), normalize_field_name(next(iter(metrics["sort"])))
+    metric = normalize_field_name(metric)
+    query = _translate_query_node(body["query"]) if "query" in body else "*:*"
+    if not isinstance(query, str) or "{!" in query:
+        return None
+    # OpenSearch puts no document without the key in a bucket, and none without the sort field in top_metrics
+    present = "%s:* AND %s:*" % (key, newest)
+    query = present if query == "*:*" else "(%s) AND %s" % (query, present)
+    expr = 'top(n=%d, unique(search(JJ_COLLECTION, q=%s, fl="%s,%s,%s", sort="%s asc,%s desc", qt="/export"), over="%s"), sort="%s desc")' \
+        % (terms["size"], ppl._stream_quoted(query), key, newest, metric, key, newest, key, metric)
+    named = "{{collection_name | default('%s')}}" % collection
+    return "/solr/%s/stream?expr=%s" % (named, named.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
+
+
 def _convert_scroll(op: dict) -> None:
     """
     Rewrite a search with ``pages`` as a ``paginated-search``, which pages with Solr's cursorMark.
@@ -5071,6 +5114,16 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
     if (op_type == "search" and op.get("param-source") == "random-vector-search-param-source" and isinstance(op.get("body"), dict)
             and op["body"] and set(op["body"]) <= _RETURNED_FIELD_KEYS):
         op["body"] = {}
+
+    if op_type == "search" and isinstance(op.get("body"), dict):
+        path = _top_by_last_document(op["body"])
+        if path:
+            for key in ("body", "index", "collection"):
+                op.pop(key, None)
+            op.update({"operation-type": "raw-request", "method": "GET", "path": path})
+            issues.append("operation '%s' orders the buckets of a terms aggregation by the last document of each: written as a "
+                          "streaming expression over /export, which returns those documents and reads every match" % op.get("name"))
+            return True
 
     # Translate search body from OpenSearch DSL to Solr JSON DSL
     if op_type in ("search", "paginated-search", "scroll-search"):
