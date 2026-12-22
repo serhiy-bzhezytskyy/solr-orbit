@@ -7090,6 +7090,32 @@ class TestPplProcedureDescriptionsInSolrWords(unittest.TestCase):
         self.assertIn("written as Solr requests", text)
 
 
+class TestModelUploadFollowsTheCollectionName(unittest.TestCase):
+    """The upload of the embedding model and the reload after it name the collection: with collection_name set they must name the same one."""
+
+    def _parameterise(self, text):
+        saved = convert_module._declared_collections
+        convert_module._declared_collections = ["quora"]
+        self.addCleanup(setattr, convert_module, "_declared_collections", saved)
+        with tempfile.TemporaryDirectory() as out:
+            with open(os.path.join(out, "p.json"), "w") as f:
+                f.write(text)
+            convert_module._parameterise_collection_name(out)
+            with open(os.path.join(out, "p.json")) as f:
+                return f.read()
+
+    def test_the_model_store_path_and_the_reload_take_collection_name(self):
+        text = ('{"path": "/solr/quora/schema/text-to-vector-model-store"}, '
+                '{"path": "/solr/admin/collections?action=RELOAD&name=quora&wt=json"}')
+        out = self._parameterise(text)
+        self.assertIn("/solr/{{ collection_name | default('quora') }}/schema/text-to-vector-model-store", out)
+        self.assertIn("action=RELOAD&name={{ collection_name | default('quora') }}&wt=json", out)
+
+    def test_another_collection_of_the_same_prefix_is_left_alone(self):
+        text = '{"path": "/solr/quora2/schema/text-to-vector-model-store"}'
+        self.assertEqual(text, self._parameterise(text))
+
+
 class TestCollectionNameParameterInTheSetup(unittest.TestCase):
     def _convert(self, names):
         """A workload whose procedure deletes and creates through shared fragments inside a with-block that pins index_name, as the originals do."""

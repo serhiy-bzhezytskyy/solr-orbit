@@ -2316,6 +2316,8 @@ def _parameterise_collection_name(output_dir: str) -> list:
     literal = re.compile(r'("(?:collection|target-collection)"\s*:\s*)"%s"' % quoted)
     variant = re.compile(r'configset_name\s*=\s*"%s(_[A-Za-z0-9_]+)"' % quoted)
     pinned = re.compile(r'(\{%%-?\s*with\b[^%%]*?)\bcollection_name\s*=\s*"%s"' % quoted)
+    model_path = re.compile(r'/solr/%s/schema/text-to-vector-model-store' % quoted)
+    reload_name = re.compile(r'action=RELOAD&name=%s&wt=json' % quoted)
     changed = False
     for root, dirs, files in os.walk(output_dir):
         dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
@@ -2330,6 +2332,9 @@ def _parameterise_collection_name(output_dir: str) -> list:
             # a config set that belongs to a variant of the collection (``<name>_fast``, ``<name>_sorted``) follows the collection: with a
             # fixed name a renamed collection would upload a config set another collection still uses, and the upload is refused
             new_text = variant.sub(lambda m: "configset_name=((collection_name | default('%s')) ~ \"%s\")" % (name, m.group(1)), new_text)
+            # the upload of the embedding model goes to the collection's own model store, and the reload that follows names the collection
+            new_text = model_path.sub(lambda m: "/solr/{{ collection_name | default('%s') }}/schema/text-to-vector-model-store" % name, new_text)
+            new_text = reload_name.sub(lambda m: "action=RELOAD&name={{ collection_name | default('%s') }}&wt=json" % name, new_text)
             if entry == "workload.json" and root == output_dir:
                 new_text = _in_collections_block(new_text, re.compile(r'("name"\s*:\s*)"%s"' % quoted),
                                                  lambda m: m.group(1) + '"{{ collection_name | default(\'%s\') }}"' % name)
