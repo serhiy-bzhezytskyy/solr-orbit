@@ -55,7 +55,7 @@ from . import ppl
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
 from .ingest import GEOIP_CONFIGSET_SUFFIX, GEOIP_DATABASE_DEFAULT, GEOIP_DATABASE_PROPERTY, UnsupportedPipeline, handler_name, pipeline_chain, uses_geoip
 from .query import (GEO_POINT_LATLON_SUFFIX, _translate_query_node, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
-                    set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
+                    set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes, _TRANSLATION_NOTES,
                     translate_date_math, translate_to_solr_json_dsl)
 
 logger = logging.getLogger(__name__)
@@ -3300,7 +3300,24 @@ def _cursor_value(kind: str, value):
     return None
 
 
-def _search_after_body(body: dict, collection: str):
+def _after_filter(fields: list, after: list) -> str:
+    """The documents that sort after *after* by *fields*, ``[(name, type, order)]``, as a filter query."""
+    def literal(kind, value):
+        if kind != "pdate":
+            return str(value)
+        moment = datetime.fromtimestamp(value // 1000, tz=timezone.utc)
+        return '"%s.%03dZ"' % (moment.strftime("%Y-%m-%dT%H:%M:%S"), value % 1000)
+
+    clauses, equal = [], []
+    for (name, kind, order), value in zip(fields, after):
+        text = literal(kind, value)
+        beyond = "%s:{%s TO *]" % (name, text) if order == "asc" else "%s:[* TO %s}" % (name, text)
+        clauses.append("(%s)" % " AND ".join(equal + [beyond]) if equal else beyond)
+        equal.append("%s:%s" % (name, text))
+    return "(%s)" % " OR ".join(clauses) if len(clauses) > 1 else clauses[0]
+
+
+def _search_after_body(body: dict, collection: str, search_pipeline=None):
     """
     The Solr body for an OpenSearch search_after, a cursorMark built from the values. Raises ``ValueError`` when it cannot be built.
 
@@ -3311,10 +3328,9 @@ def _search_after_body(body: dict, collection: str):
     drops the values would fetch the first page again and report success.
     """
     after, sort = body.get("search_after"), body.get("sort")
-    if isinstance(body.get("query"), dict) and "hybrid" in body["query"]:
-        # Solr 10.1.0 answers a cursorMark next to the combiner with HTTP 400 ("Unsupported functionality for Combined Queries"), so the
-        # operation would run and end in an error
-        raise ValueError("search_after next to a hybrid query is not translated: Solr refuses a cursorMark with the combiner")
+    # Solr 10.1.0 answers a cursorMark next to the combiner with HTTP 400 ("Unsupported functionality for Combined Queries"), so next
+    # to a hybrid query the position is a filter on the sort fields
+    hybrid = isinstance(body.get("query"), dict) and "hybrid" in body["query"]
     known = {name for name, _ in _field_types}
     if collection not in known:
         # an operation names its collection with a template ({{ index_name | default('big5') }}), which is a placeholder while
@@ -3344,6 +3360,15 @@ def _search_after_body(body: dict, collection: str):
     after = [_cursor_value(_field_types[(collection, normalize_field_name(f))], v) for (f, _), v in zip(fields, after)]
     if any(v is None for v in after):
         raise ValueError("search_after is carried for plong, pdate and pfloat sort fields with non-negative values only")
+    if hybrid:
+        translated = translate_to_solr_json_dsl({k: v for k, v in body.items() if k != "search_after"}, strict=True,
+                                                search_pipeline=search_pipeline)
+        described = [(normalize_field_name(f), _field_types[(collection, normalize_field_name(f))], order) for f, order in fields]
+        translated["filter"] = [_after_filter(described, after)]
+        _TRANSLATION_NOTES.add("a search_after next to a hybrid query is written as a filter on the sort fields, since Solr refuses a "
+                               "cursorMark with the combiner: it selects the documents after the given values, cannot continue from a page "
+                               "it returned, and leaves out documents that lack a sort field")
+        return translated
     translated = translate_to_solr_json_dsl({k: v for k, v in body.items() if k not in ("search_after", "sort")}, strict=True)
     direction = fields[-1][1]
     translated["sort"] = ",".join(f"{normalize_field_name(f)} {order}" for f, order in fields) + f",id {direction}"
@@ -5103,7 +5128,13 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         try:
             if op_type != "search":
                 raise ValueError("a paged operation starts its own cursor, so a search_after has nowhere to go")
-            op["body"] = _search_after_body(op["body"], op.get("collection") or op.get("index") or _setup["collection"])
+            pipeline = (op.get("request-params") or {}).get("search_pipeline")
+            hybrid = isinstance(op["body"].get("query"), dict) and "hybrid" in op["body"]["query"]
+            op["body"] = _search_after_body(op["body"], op.get("collection") or op.get("index") or _setup["collection"], pipeline)
+            if hybrid and pipeline is not None:
+                op["request-params"].pop("search_pipeline")
+                if not op["request-params"]:
+                    del op["request-params"]
         except ValueError as exc:
             logger.warning("Skipping operation '%s': %s", op.get("name", "?"), exc)
             return _exclude(op, f"not translated: {exc}", skipped, label=f"{op.get('name', '?')} (not translated: {exc})")

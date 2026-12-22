@@ -2809,11 +2809,19 @@ class TestSearchAfter(unittest.TestCase):
         self.assertEqual("PRCP desc,date asc,id asc", op["body"]["sort"])
         self.assertEqual(self.wc._cursor_mark([5.0, 2, "~"]), op["body"]["params"]["cursorMark"])
 
-    def test_a_search_after_on_the_score_or_next_to_a_hybrid_query_is_left_out(self):
+    def test_next_to_a_hybrid_query_a_search_after_is_a_filter(self):
+        self.wc._field_types[("c", "PRCP")] = "pfloat"
+        self.wc._field_types[("c", "date")] = "pdate"
+        op, _ = self._op({"size": 100, "query": {"hybrid": {"queries": [{"term": {"n": "x"}}]}},
+                          "sort": [{"PRCP": "desc"}, {"date": "asc"}], "search_after": [5, 2],
+                          "search_pipeline": {"phase_results_processors": [{"score-ranker-processor": {"combination": {"technique": "rrf"}}}]}})
+        self.assertEqual(['(PRCP:[* TO 5.0} OR (PRCP:5.0 AND date:{"1970-01-01T00:00:00.002Z" TO *]))'], op["body"]["filter"])
+        self.assertEqual("PRCP desc, date asc", op["body"]["sort"])
+        self.assertNotIn("cursorMark", json.dumps(op))
+
+    def test_a_search_after_on_the_score_is_left_out(self):
         self.wc._field_types[("c", "PRCP")] = "pfloat"
         for body in ({"query": {"match_all": {}}, "sort": [{"_score": {"order": "asc"}}], "search_after": [5]},
-                     {"size": 100, "query": {"hybrid": {"queries": [{"term": {"n": "x"}}]}}, "sort": [{"PRCP": "desc"}], "search_after": [5],
-                      "search_pipeline": {"phase_results_processors": [{"score-ranker-processor": {"combination": {"technique": "rrf"}}}]}},
                      {"query": {"match_all": {}}, "sort": [{"PRCP": "desc"}], "search_after": [-1]}):
             op, _ = self._op(body)
             self.assertNotIn("cursorMark", json.dumps(op), body)

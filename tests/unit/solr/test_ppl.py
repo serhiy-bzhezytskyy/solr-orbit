@@ -394,6 +394,23 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
             with self.assertRaises(ppl.PplUntranslatable):
                 ppl.request(query)
 
+    def test_a_percentile_next_to_a_sum_of_a_flag_joins_a_filtered_count(self):
+        path, note = ppl.request("source = T | eval err = if(s >= 500, 1, 0) | stats count() as n, percentile(t, 99) as p, sum(err) as e by a, b "
+                                 "| where n >= 10 | sort - p | head 25")
+        expr = unquote_plus(path)
+        self.assertIn('sort(facet({{', expr) if "{{" in expr else self.assertIn("sort(facet(T, ", expr)
+        self.assertIn('q="s:[500 TO *]"', expr)
+        self.assertIn("leftOuterJoin(", expr)
+        self.assertIn('on="a,b"', expr)
+        self.assertIn("count(*) as n, per(t,99) as p, coalesce(e,0) as e", expr)
+        self.assertIn("gteq(n,10)", expr)
+        self.assertIn('top(n=25, sort(having(', expr)
+        self.assertIn("PPL aliases", note)
+
+    def test_a_percentile_next_to_another_eval_is_still_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | eval w = if(s >= 500, 2, 0) | stats percentile(t, 99) as p, sum(w) as e by a | sort - p | head 5")
+
     def test_a_date_without_a_time_is_its_midnight(self):
         expr, _, _ = self._expr("source = T | where d >= '2013-07-01' and d <= '2013-07-31' and s = '2013-07-01' | eval e = s | stats count() as c by e | sort - c | head 3",
                                 dates={"d"})

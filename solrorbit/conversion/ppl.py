@@ -881,6 +881,68 @@ def _facet(q, keys, aggs, sort_names, limit, spans, evals):
         _stream_quoted(q), _stream_quoted(",".join(keys)), _stream_quoted(",".join(order)), limit if limit is not None else -1, ", ".join(metrics))
 
 
+def _flag_facet(q, keys, aggs, evals, having, sort_names, limit, date_fields):
+    """A percentile next to ``sum(flag)``, where ``flag = if(field <op> number, 1, 0)``, and a condition after ``stats``: a ``facet`` for the
+    metrics, and for each flag a second one that counts the documents the condition matches, joined by the group keys. Both are sorted
+    again by the streaming comparator, which the join reads them by. Returns None for what this does not read."""
+    columns, metrics, joins, names = list(keys), [], [], {}
+    for fn, expr, alias in aggs:
+        if not alias or alias in keys:
+            return None
+        flag = re.fullmatch(r"SUM\((`?[^`()]+`?)\)", expr)
+        name = normalize_field_name(_plain_name(flag.group(1))) if flag else None
+        if name in evals:
+            spec = evals[name]
+            if not isinstance(spec, tuple) or (spec[3], spec[4]) != ("1", "0"):
+                return None
+            joins.append((alias, _LuceneConditions("%s %s %s" % spec[:3], date_fields).parse()))
+            columns.append("coalesce(%s,0) as %s" % (alias, alias))
+        else:
+            percentile = re.fullmatch(r"PERCENTILE\((.+), ([\d.]+)\)", expr)
+            plain = re.fullmatch(r"(COUNT|SUM|MIN|MAX|AVG)\((\*|`?[^`()]+`?)\)", expr)
+            if percentile:
+                metric = "per(%s,%s)" % (normalize_field_name(_plain_name(percentile.group(1))), percentile.group(2))
+            elif plain:
+                argument = "*" if plain.group(2) == "*" else normalize_field_name(_plain_name(plain.group(2)))
+                metric = "%s(%s)" % (plain.group(1).lower(), argument)
+            else:
+                return None
+            metrics.append(metric)
+            columns.append("%s as %s" % (metric, alias))
+        names[alias] = alias
+    if not metrics:
+        return None
+    buckets, ordered = _stream_quoted(",".join(keys)), _stream_quoted(",".join("%s asc" % key for key in keys))
+
+    def facet(query, wanted):
+        return "facet(JJ_COLLECTION, q=%s, buckets=%s, bucketSorts=%s, bucketSizeLimit=-1, %s)" % (
+            _stream_quoted(query), buckets, ordered, ", ".join(wanted))
+
+    stream = "sort(%s, by=%s)" % (facet(q, metrics), ordered)
+    for alias, condition in joins:
+        matching = condition if q == "*:*" else "(%s) AND %s" % (q, condition)
+        counted = "select(%s, %s, count(*) as %s)" % (facet(matching, ["count(*)"]), ", ".join(keys), alias)
+        stream = "leftOuterJoin(%s, sort(%s, by=%s), on=%s)" % (stream, counted, ordered, buckets)
+    stream = "select(%s, %s)" % (stream, ", ".join(columns))
+    for condition in having:
+        m = re.fullmatch(r"(`[^`]+`|\w+)\s*(>=|<=|>|<|=)\s*(\d+(?:\.\d+)?)", condition.strip())
+        if not m or _plain_name(m.group(1)) not in names:
+            return None
+        stream = "having(%s, %s(%s,%s))" % (stream, _EVAL_FUNCTIONS[m.group(2)], _plain_name(m.group(1)), m.group(3))
+    order = []
+    for name, desc in sort_names:
+        if name not in names and name not in keys:
+            return None
+        order.append("%s %s" % (name, "desc" if desc else "asc"))
+    if order:
+        stream = "sort(%s, by=%s)" % (stream, _stream_quoted(",".join(order)))
+    if limit is not None:
+        if not order:
+            return None
+        stream = "top(n=%d, %s, sort=%s)" % (limit, stream, _stream_quoted(",".join(order)))
+    return stream
+
+
 def _shifted_sums(q, aggs, evals, date_fields, sort, limit):
     """``sum(f + 1) as a, sum(f + 2) as b`` as ``sum(f)`` and ``count(*)`` over the documents that have the field: the sum of ``f + n`` is
     the sum of ``f`` plus ``n`` for each of them. Only sums of one field are read, since the query is narrowed to it."""
@@ -1178,6 +1240,11 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         if limit is not None or sort:
             raise PplUntranslatable("a sort or a head after an aggregate without a group key has no streaming form")
         return "stats(JJ_COLLECTION, q=%s, %s)" % (_stream_quoted(q), ", ".join(metrics)), collection, jinja, []
+    if (group and (having or evals) and not after and offset is None and not spans and not any(k in evals for k in keys)
+            and any(expr.startswith("PERCENTILE(") for _, expr, _ in aggs)):
+        joined = _flag_facet(q, keys, aggs, evals, having, sort_names, limit, date_fields)
+        if joined:
+            return joined, collection, jinja, []
     if having and (not group or any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ")) for _, expr, _ in aggs)):
         raise PplUntranslatable("a condition after this stats has no streaming form here")
     if after and (one_group is False and not group or any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ", "AVG(")) for _, expr, _ in aggs)):
@@ -1401,6 +1468,10 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=(), windo
         collection = _collection_text(collection, jinja)
         path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
         path = path.replace("JJ_START", window[0]).replace("JJ_END", window[1])
+        if "leftOuterJoin(" in expr:
+            return path, ("Written as a streaming expression, since Solr's SQL cannot run this statement (%s): a facet for the metrics, "
+                          "joined with a filtered count for each sum of a condition. The columns keep the PPL aliases. A document that lacks "
+                          "a group key is in no group." % sql_refusal)
         note = ("Written as a streaming expression%s, since Solr's SQL cannot run this statement (%s). The columns are named after "
                 "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL."
                 % ("" if "timeseries(" in expr else " over /export", sql_refusal))
