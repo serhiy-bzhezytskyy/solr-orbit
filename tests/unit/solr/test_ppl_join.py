@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 from urllib.parse import unquote_plus
 
-from solrorbit.conversion import ppl_join, workload_converter
+from solrorbit.conversion import ppl, ppl_join, workload_converter
 
 CATALOG = {
     "orders": {"collection": "{{ prefix | default('') }}orders", "rows": 1000,
@@ -115,3 +115,29 @@ class TestWhatIsNotReadIsRefused(unittest.TestCase):
                       "source = orders | where regexp_replace(o_comment, 'a', 'b') = 'c' | fields o_total"):
             with self.assertRaises(ppl_join.PplJoinUntranslatable, msg=query):
                 expr(query)
+
+
+class TestGroupsByTheHostOfAUrl(unittest.TestCase):
+    QUERY = (r"source = hits | Referer != '' | eval k = regexp_replace(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') "
+             r"| stats avg(length(Referer)) as l, count() as c, min(Referer) by k | where c > 100000 | sort - l | head 25")
+
+    def test_the_smallest_value_of_each_host_is_joined_to_the_metrics_of_the_large_hosts(self):
+        path, note = ppl.request(self.QUERY)
+        out = unquote_plus(path)
+        self.assertTrue(path.startswith("/solr/{{ collection_name | default('hits') }}/stream?expr="), path[:80])
+        self.assertIn('unique(sort(select(search({{ collection_name | default(\'hits\') }}, q="Referer:[* TO *]"', out)
+        self.assertIn('by="k asc, Referer asc"), over="k"), hashed=sort(having(', out)
+        self.assertIn("gt(count(*),100000)", out)
+        self.assertIn('k, avg(length_of) as l, count(*) as c, Referer as min_Referer), sort="l desc")', out)
+        self.assertIn("www.", out)
+        self.assertIn("min_field", note)
+
+    def test_another_regular_expression_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request(self.QUERY.replace("([^/]+)/.*$", "([^.]+)[.].*$"))
+
+
+class TestAHeldQueryString(unittest.TestCase):
+    def test_the_escapes_of_json_are_read(self):
+        self.assertEqual(r"x = regexp_replace(a, '\.', '\1')", workload_converter._json_string(r"x = regexp_replace(a, '\\.', '\\1')"))
+        self.assertEqual("a\nb", workload_converter._json_string("a\nb"))

@@ -1441,9 +1441,66 @@ def _collection_text(collection, jinja):
     return "{{ collection_name | default('%s') }}" % collection
 
 
+# the one regular expression that is read as a group key: the host of a URL, without a leading "www."
+_HOST_PATTERN = r"^https?://(?:www\.)?([^/]+)/.*$"
+
+
+def _host_groups(query):
+    """(streaming expression, collection, jinja) of the query that groups URLs by their host, or None for any other query.
+
+    ``<field> != '' | eval k = regexp_replace(<field>, <the host pattern>, '\\1') | stats avg(length(<field>)) as l, count() as c,
+    min(<field>) by k | where c > N | sort - l | head M``
+
+    ``min`` of a stream reads numbers only, so the smallest value of each host is the first row of the rows sorted by host and value,
+    and it is joined to the metrics of the hosts that pass the condition. No evaluator replaces by a regular expression: the host is
+    the third part of the value split at "/", and "www." is put before it so that the split which removes it always finds one.
+    """
+    stages = _stages(query)
+    if len(stages) != 7:
+        return None
+    source, condition, evaluated, stats, having, sort, head = stages
+    where = re.fullmatch(r"(?:where\s+)?(\w+)\s*!=\s*''", condition)
+    if not where:
+        return None
+    field = where.group(1)
+    name = re.fullmatch(r"eval\s+(\w+)\s*=\s*regexp_replace\(\s*%s\s*,\s*'([^']*)'\s*,\s*'\\1'\s*\)" % field, evaluated)
+    if not name or name.group(2) != _HOST_PATTERN:
+        return None
+    key = name.group(1)
+    metrics = re.fullmatch(r"stats\s+avg\(\s*length\(\s*%s\s*\)\s*\)\s+as\s+(\w+)\s*,\s*count\(\)\s+as\s+(\w+)\s*,\s*min\(\s*%s\s*\)\s+by\s+%s"
+                           % (field, field, key), stats)
+    if not metrics:
+        return None
+    average, count = metrics.groups()
+    more = re.fullmatch(r"where\s+%s\s*>\s*(\d+)" % count, having)
+    limit = re.fullmatch(r"head\s+(\d+)", head)
+    if not more or not limit or not re.fullmatch(r"sort\s+-\s*%s" % average, sort):
+        return None
+    collection, jinja = _parse(source, ())[:2]
+    host = 'valueAt(split(concat(%s,"/a/b/c"),"/"),2)' % field
+    stripped = 'valueAt(split(concat("www.",%s),"^www[.](www[.](?=.))?"),1)' % host
+    keyed = 'select(search(JJ_COLLECTION, q="%s:[* TO *]", fl="%s", sort="%s asc", qt="/export"), %s, %%sif(matches(%s,%s),%s,%s) as %s)' % (
+        field, field, field, field, field, _stream_quoted("^https?://[^/]+/.*$"), stripped, field, key)
+    measured = keyed % ("sub(length(split(%s,\"\")),1) as length_of, " % field)
+    totals = 'having(rollup(sort(%s, by="%s asc"), over="%s", count(*), avg(length_of)), gt(count(*),%s))' % (measured, key, key, more.group(1))
+    smallest = 'unique(sort(%s, by="%s asc, %s asc"), over="%s")' % (keyed % "", key, field, key)
+    joined = 'hashJoin(%s, hashed=sort(%s, by="%s asc"), on="%s")' % (smallest, totals, key, key)
+    columns = "select(%s, %s, avg(length_of) as %s, count(*) as %s, %s as min_%s)" % (joined, key, average, count, field, field)
+    return 'top(n=%s, %s, sort="%s desc")' % (limit.group(1), columns, average), collection, jinja
+
+
 def request(query, integer_fields=(), numeric_fields=None, date_fields=(), window=("REPLACE_WITH_START", "REPLACE_WITH_END")):
     """(the path of the raw request, a note or None) for a PPL query: ``/solr/<collection>/sql?stmt=...``, or, for a statement the handler
     cannot run, ``/solr/<collection>/stream?expr=...``."""
+    hosts = _host_groups(query)
+    if hosts:
+        expr, collection, jinja = hosts
+        collection = _collection_text(collection, jinja)
+        path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
+        return path, ("Written as a streaming expression, since neither Solr's SQL nor a stream replaces by a regular expression: the host "
+                      "is split out of the value, and the smallest value of each host is the first row of the rows sorted by host and value. "
+                      "The rows of the collection are sorted in the memory of one node, twice. The columns keep the PPL names, and "
+                      "min(field) is min_field.")
     try:
         sql, collection, jinja, mode, offset_on_group = to_sql(query, integer_fields)
     except PplNeedsStream as sql_refusal:

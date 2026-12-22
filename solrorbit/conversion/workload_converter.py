@@ -4980,6 +4980,14 @@ def _planned_ppl_request(query: str):
                   "other side is opened. The columns keep the PPL names.")
 
 
+def _json_string(text: str) -> str:
+    """The value of a JSON string that was held as it is written, or *text* itself if it does not read as one."""
+    try:
+        return json.loads('"%s"' % text)
+    except ValueError:
+        return text
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -5030,7 +5038,7 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         query = body.get("query") if isinstance(body, dict) else None
         held = re.fullmatch(r"__J_(\d+)__", query) if isinstance(query, str) else None
         if held and int(held.group(1)) < len(_jinja_tokens):
-            query = _jinja_tokens[int(held.group(1))][0]  # a string with a template expression in it is held whole
+            query = _json_string(_jinja_tokens[int(held.group(1))][0])  # a string with a template expression in it is held whole
         if isinstance(query, str):
             query = _with_value_changes(op_name, query, issues)
         reason = _PPL_REASON
