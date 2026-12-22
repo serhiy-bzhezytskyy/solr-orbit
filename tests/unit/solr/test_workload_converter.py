@@ -7260,3 +7260,32 @@ class TestCollectionNameParameterInTheSetup(unittest.TestCase):
             self.assertNotIn('"collection": "%s"' % name, with_prefix)
         self.assertIn('"configset-path"', with_prefix)
         self.assertNotIn("p_configsets", with_prefix)
+
+
+class TestTemplatedFileSeesTheOpenSearchVersion(unittest.TestCase):
+    """A workload file that reads ``distribution_version`` was rendered without it, so a condition on the version fell into its
+    else branch, the one written for the oldest OpenSearch."""
+
+    TEMPLATE = ('{% if distribution_version.split(".") | map("int") | list >= [2, 0, 0] %}'
+                '{"interval": "calendar_interval"}{% else %}{"interval": "interval"}{% endif %}')
+
+    def _load(self, params):
+        from solrorbit.conversion import workload_converter as wc
+        saved = dict(wc._template_vars)
+        wc._template_vars.clear()
+        wc._template_vars.update(params)
+        try:
+            with tempfile.TemporaryDirectory() as src:
+                path = os.path.join(src, "workload.json")
+                with open(path, "w") as f:
+                    f.write(self.TEMPLATE)
+                return wc._load_workload_json(path)
+        finally:
+            wc._template_vars.clear()
+            wc._template_vars.update(saved)
+
+    def test_a_condition_on_the_version_takes_the_branch_of_the_newest_opensearch(self):
+        self.assertEqual({"interval": "calendar_interval"}, self._load({}))
+
+    def test_a_version_given_as_a_workload_parameter_wins(self):
+        self.assertEqual({"interval": "interval"}, self._load({"distribution_version": "1.3.0"}))
