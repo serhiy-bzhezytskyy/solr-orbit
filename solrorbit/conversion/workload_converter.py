@@ -1279,6 +1279,8 @@ _BOUND_DEFAULTS = {"noaa": {"date_range_start": "1997-05-19T00:00:00Z", "date_ra
                    # the first and last day of the hosted corpus's 56,048,585 documents
                    "elb_logs": {"date_range_start": "2026-09-14T00:00:00Z", "date_range_end": "2026-10-10T00:00:00Z"},
                    "nested": {"date_range_start": "2008-07-01T00:00:00Z", "date_range_end": "2016-04-01T00:00:00Z"},
+                   # July 2013, the month the hits were collected in; the last EventTime of the test-mode sample is just past its end
+                   "clickbench": {"date_range_start": "2013-07-01T00:00:00Z", "date_range_end": "2013-08-02T00:00:00Z"},
                    "pmc": {"date_range_start": "2006-02-01T00:00:00Z", "date_range_end": "2016-05-01T00:00:00Z"}}
 
 # The collections whose mapping has objects: their documents are nested JSON, and Solr's /update reads an object as an atomic

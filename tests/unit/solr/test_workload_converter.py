@@ -5962,7 +5962,7 @@ class TestBoundDefaults(unittest.TestCase):
         facets = _convert_aggregations_to_facets(aggs)
         self.assertEqual("{{ date_range_end | default('2023-01-13T02:00:00Z') }}", facets["d"]["end"])
         self.assertEqual("{{ metrics_size_histogram_start | default('1000') }}", facets["n"]["start"])
-        for workload in ("http_logs", "nested", "pmc"):
+        for workload in ("clickbench", "http_logs", "nested", "pmc"):
             self.assertIn("date_range_start", _BOUND_DEFAULTS[workload])
             self.assertIn("date_range_end", _BOUND_DEFAULTS[workload])
 
