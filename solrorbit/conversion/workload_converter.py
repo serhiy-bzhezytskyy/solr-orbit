@@ -5707,7 +5707,7 @@ Solr Orbit format by `solrorbit.conversion.workload_converter`.
 
 ## Metadata
 
-- **Source workload**: `{os.path.abspath(source_dir)}`
+- **Source workload**: `{os.path.basename(os.path.abspath(source_dir))}`
 - **Converted at**: `{timestamp}`
 - **Converter version**: solr.conversion.workload_converter v1.0
 {skipped_section}{issues_section}{todo_section}
