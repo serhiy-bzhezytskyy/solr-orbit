@@ -51,7 +51,7 @@ from xml.sax.saxutils import escape
 
 from .detector import is_opensearch_workload
 from .field import normalize_field_name
-from . import ppl
+from . import ppl, ppl_join
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
 from .ingest import GEOIP_CONFIGSET_SUFFIX, GEOIP_DATABASE_DEFAULT, GEOIP_DATABASE_PROPERTY, UnsupportedPipeline, handler_name, pipeline_chain, uses_geoip
 from .query import (GEO_POINT_LATLON_SUFFIX, _translate_query_node, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
@@ -482,6 +482,8 @@ _UNUSED_COLLECTIONS = {
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
 # and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
 _setup = {"collection": None, "shards": 1, "replicas": 0, "sorted": False}
+# what a PPL query over several collections is planned with: {name: {"collection": name in the converted workload, "rows": documents}}
+_collection_catalog = {}
 
 # Date fields whose mapping accepts an epoch number, with the unit: {field: "epoch_second" | "epoch_millis"}.
 # `pdate` takes only ISO-8601, so a bulk operation carries this for the runner to convert those numbers.
@@ -1074,6 +1076,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _transform_waits.clear()
     _skip_reasons.clear()
     _field_types.clear()
+    _collection_catalog.clear()
     _excluded_procedures.clear()
     _all_indices.clear()
     _setup.update(collection=None, shards=1, replicas=0,
@@ -1148,6 +1151,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
 
     # --- Write converted workload.json (template-preserving) ---
     _write_converted_workload_json(workload_path, rendered_workload, output_dir, issues, skipped)
+    _collection_catalog.update(_catalog_of_collections(rendered_workload, output_dir))
 
     # --- Process operations / test_procedures fragment files referenced via benchmark.collect() ---
     _process_collected_files(source_dir, output_dir, issues, skipped)
@@ -4935,6 +4939,47 @@ def _convert_reindex(op, issues, skipped, output_dir):
     return True
 
 
+# a Solr field type as the planner of PPL reads it
+_PLANNER_KINDS = {"string": "string", "pdate": "date", "plong": "long", "pint": "int", "pfloat": "double", "pdouble": "double"}
+
+
+def _catalog_of_collections(rendered_workload: dict, output_dir: str) -> dict:
+    """The collections of the converted workload, by the name a PPL query gives them, with the documents their corpora hold."""
+    rows = {}
+    for corpus in rendered_workload.get("corpora", []):
+        for documents in corpus.get("documents", []):
+            target = documents.get("target-index") or documents.get("target-collection")
+            rows[target] = rows.get(target, 0) + int(documents.get("document-count", 0))
+    with open(os.path.join(output_dir, "workload.json"), encoding="utf-8") as f:
+        written = f.read()
+    catalog = {}
+    for index in rendered_workload.get("indices", []):
+        name = index.get("name")
+        declared = re.search(r'"name"\s*:\s*"((?:\{\{[^}]*\}\})*%s)"' % re.escape(name or ""), written) if name else None
+        if declared:
+            # the collections of a workload that declares several take a prefix after this is read, and a path is not rewritten then
+            prefix = _PREFIX if len(_declared_collections) > 1 and declared.group(1) == name else ""
+            catalog[name] = {"collection": prefix + declared.group(1), "rows": rows.get(name, 0)}
+    return catalog
+
+
+def _planned_ppl_request(query: str):
+    """(path, note) of a PPL query that the planner of joins and subqueries reads, or (None, None)."""
+    catalog = {}
+    for name, entry in _collection_catalog.items():
+        fields = {field: _PLANNER_KINDS.get(kind, "text" if kind.startswith("text") else None)
+                  for (collection, field), kind in _field_types.items() if collection == name}
+        catalog[name] = dict(entry, fields={field: kind for field, kind in fields.items() if kind})
+    try:
+        path = ppl_join.request(query, catalog)
+    except ppl_join.PplJoinUntranslatable as exc:
+        logger.debug("The planner of PPL over several collections refused a query: %s", exc)
+        return None, None
+    return path, ("Written as a streaming expression, since Solr's SQL has no form of this query here. The smaller sides of its joins are "
+                  "held in memory, chosen by the document counts of the corpora, and each is sorted, so that it is read before the "
+                  "other side is opened. The columns keep the PPL names.")
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -4998,6 +5043,15 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
                 sql_path, note = ppl.request(query, integers, numeric, dates, window)
             except ppl.PplUntranslatable as exc:
                 reason = "%s; its statement in Solr's SQL was tried and refused: %s" % (_PPL_REASON, exc)
+                sql_path, note = _planned_ppl_request(query)
+                if sql_path:
+                    op["method"], op["path"], op["description"] = "GET", sql_path, note
+                    for key in ("body", "body-params"):
+                        op.pop(key, None)
+                    _name_by_handler(op, op_name, sql_path)
+                    issues.append("operation '%s' is a PPL query written as a streaming expression that joins and groups in the stream "
+                                  "handler: the smaller sides are held in the memory of one node" % op_name)
+                    return True
             else:
                 op["method"], op["path"] = "GET", sql_path
                 if note:
