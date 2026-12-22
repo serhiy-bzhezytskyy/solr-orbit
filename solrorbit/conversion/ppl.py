@@ -365,13 +365,18 @@ class _LuceneConditions(_Conditions):
     def _value(raw, kind, in_range=False):
         if kind == "str" and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", raw):
             return raw.replace(" ", "T") + "Z"
+        if kind == "num" and not in_range and raw.startswith("-"):
+            return "\\" + raw  # a bare -1 after the colon reads as a prohibited clause
         return raw if kind == "num" or in_range and kind == "str" and re.fullmatch(r"[\w:.+-]+", raw) else _quoted(raw)
 
     def _join_and(self, parts):
         return "(" + " AND ".join(parts) + ")"
 
     def _negate(self, inner):
-        return "(*:* -%s)" % inner
+        # PPL's comparison with a missing value is null, and so is its negation: a negated condition on one field keeps only the
+        # documents that have it. (A negated group of several conditions keeps the documents that lack a field, as before.)
+        one = re.match(r"([A-Za-z_@][\w.@]*):(?!\*$)", inner)
+        return "(%s:* -%s)" % (one.group(1), inner) if one else "(*:* -%s)" % inner
 
     def _group(self, inner):
         return inner if inner.startswith("(") else "(" + inner + ")"  # an OR and an AND are written in parentheses already
@@ -394,7 +399,8 @@ class _LuceneConditions(_Conditions):
         return "(" + " OR ".join("%s:%s" % (f, one) for f in fields) + ")"
 
     def _in(self, left, values):
-        return "%s:(%s)" % (left, " OR ".join(_quoted(v) if not re.fullmatch(r"-?\d+(\.\d+)?", v) else v for v in values))
+        return "%s:(%s)" % (left, " OR ".join(_quoted(v) if not re.fullmatch(r"-?\d+(\.\d+)?", v) else
+                                              "\\" + v if v.startswith("-") else v for v in values))
 
     def _compare(self, left, op, right, right_kind):
         if right == "" and right_kind == "str":
@@ -404,7 +410,7 @@ class _LuceneConditions(_Conditions):
         if op == "=":
             return "%s:%s" % (left, self._value(right, right_kind))
         if op in ("!=", "<>"):
-            return "(*:* -%s:%s)" % (left, self._value(right, right_kind))
+            return self._negate("%s:%s" % (left, self._value(right, right_kind)))
         v = self._value(right, right_kind, in_range=True)
         return {">": "%s:{%s TO *]", ">=": "%s:[%s TO *]", "<": "%s:[* TO %s}", "<=": "%s:[* TO %s]"}[op] % (left, v)
 
@@ -471,7 +477,7 @@ def _parse(query, integer_fields):
             where_raw.append(rest)
         elif word == "eval":
             if aggs is not None:
-                raise PplUntranslatable("an eval after stats has no form here")
+                raise PplNeedsStream("an eval after stats has no form in Solr's SQL here")
             m = re.fullmatch(r"(\w+)\s*=\s*if\(\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", rest, re.S)
             if not m:
                 case = _parse_case(rest) or _parse_computed(rest)
@@ -561,6 +567,10 @@ def _parse(query, integer_fields):
             raise PplUntranslatable("bin with bins=N on a time field is OpenSearch's auto_date_histogram (the SQL plugin pushes it down as one): "
                                     "the interval is chosen from the matched data while it aggregates, and Solr has no such aggregation; "
                                     "not ported, as the DSL operations that use it are not")
+        elif word == "timechart":
+            raise PplNeedsStream("the PPL command 'timechart' has no form in Solr's SQL here")
+        elif word == "dedup":
+            raise PplNeedsStream("the PPL command 'dedup' has no form in Solr's SQL here")
         else:
             raise PplUntranslatable("the PPL command '%s' has no form in Solr's SQL here" % word)
 
@@ -818,6 +828,158 @@ def _shifted_sums(q, aggs, evals, date_fields, sort, limit):
     return "select(stats(JJ_COLLECTION, q=%s, %s, count(*)), %s)" % (_stream_quoted(q), total, ", ".join(columns))
 
 
+def _stages(query):
+    """The commands of a PPL query; a Jinja2 expression keeps its ``|``."""
+    jinja = []
+
+    def stash(m):
+        jinja.append(m.group(0))
+        return "__ppl_jinja_%d__" % (len(jinja) - 1)
+
+    parts = [part.strip() for part in _split_top(_JINJA.sub(stash, query), "|")]
+    return [re.sub(r"__ppl_jinja_(\d+)__", lambda m: jinja[int(m.group(1))], part) for part in parts]
+
+
+def _dedup_stream(stages):
+    """``sort ... | dedup a, b | fields ... [| sort ...] [| head n]``: the first document of each combination in the order of the first sort.
+
+    ``unique`` keeps the first tuple of each run, so the search is ordered by the keys and then by that sort. PPL's dedup drops a document
+    that lacks a key, so the query keeps the documents that have them all."""
+    at = next(i for i, stage in enumerate(stages) if stage.split(" ", 1)[0].lower() == "dedup")
+    names = stages[at].partition(" ")[2]
+    if not re.fullmatch(r"\s*(`[^`]+`|[A-Za-z_@][\w.@]*)(\s*,\s*(`[^`]+`|[A-Za-z_@][\w.@]*))*\s*", names):
+        raise PplUntranslatable("dedup with a number or an option has no form here")
+    keys = [normalize_field_name(_plain_name(k)) for k in names.split(",")]
+    before, after = stages[:at], stages[at + 1:]
+    words = [stage.split(" ", 1)[0].lower() for stage in after]
+    if words[:1] != ["fields"] or words[1:] not in ([], ["sort"], ["head"], ["sort", "head"]):
+        raise PplUntranslatable("only 'fields', then 'sort' and 'head', are read after a dedup")
+    if any(stage.split(" ", 1)[0].lower() not in ("where", "sort") for stage in before[1:]):
+        raise PplUntranslatable("only 'where' and 'sort' are read before a dedup")
+    collection, jinja, _, where_raw, _, _, _, first, _, _, _ = _parse(" | ".join(before), ())
+    _, _, _, _, _, _, fields, last, limit, offset, _ = _parse(" | ".join([before[0]] + after), ())
+    if offset is not None:
+        raise PplUntranslatable("'head N from M' has no streaming form")
+    wanted = [normalize_field_name(_plain_name(f)) for f in fields]
+    first = [(normalize_field_name(_plain_name(n)), desc) for n, desc in first]
+    last = [(normalize_field_name(_plain_name(n)), desc) for n, desc in last] or first or [(k, False) for k in keys]
+
+    def order(pairs):
+        return ",".join("%s %s" % (name, "desc" if desc else "asc") for name, desc in pairs)
+
+    q = " AND ".join([_LuceneConditions(w).parse() for w in where_raw] + ["%s:*" % k for k in keys])
+    searched = [(k, False) for k in keys] + [(n, desc) for n, desc in first if n not in keys]
+    search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
+        _stream_quoted(q), _stream_quoted(_fl(wanted + [n for n, _ in searched + last])), _stream_quoted(order(searched)))
+    unique = "unique(%s, over=%s)" % (search, _stream_quoted(",".join(keys)))
+    if limit is None:
+        return "sort(%s, by=%s)" % (unique, _stream_quoted(order(last))), collection, jinja, []
+    return "top(n=%d, %s, sort=%s)" % (limit, unique, _stream_quoted(order(last))), collection, jinja, []
+
+
+def _derived(text, columns):
+    """``round(a * 100.0 / b, 4)`` over the columns of a ``stats`` as streaming evaluators. PPL's division by zero is null."""
+    refused = PplUntranslatable("the expression '%s' after stats has no form here" % text.strip()[:60])
+    tokens = re.findall(r"\s*(\d+(?:\.\d+)?|\w+|[-+*/(),])", text)
+    if "".join(tokens) != re.sub(r"\s", "", text):
+        raise refused
+    tokens.append(None)
+
+    def take(expected=None):
+        token = tokens.pop(0)
+        if expected and token != expected:
+            raise refused
+        return token
+
+    def value():
+        token = take()
+        if token == "(":
+            inner = total()
+            take(")")
+            return inner
+        if token == "round" and tokens[0] == "(":
+            take("(")
+            inner = total()
+            take(",")
+            digits = take()
+            take(")")
+            if not digits or not digits.isdigit():
+                raise refused
+            return "precision(%s,%s)" % (inner, digits)
+        if token and re.fullmatch(r"\d+(\.\d+)?", token):
+            return token
+        if token in columns:
+            return columns[token]
+        raise refused
+
+    def product():
+        out = value()
+        while tokens[0] in ("*", "/"):
+            if take() == "*":
+                out = "mult(%s,%s)" % (out, value())
+            else:
+                by = value()
+                # if() evaluates both of its branches, so the division itself must not see a zero
+                out = 'if(eq(%s,0),"null",div(%s,if(eq(%s,0),1,%s)))' % (by, out, by, by)
+        return out
+
+    def total():
+        out = product()
+        while tokens[0] in ("+", "-"):
+            out = "%s(%s,%s)" % ("add" if take() == "+" else "sub", out, product())
+        return out
+
+    out = total()
+    if tokens != [None]:
+        raise refused
+    return out
+
+
+_GAP_UNITS = (("DAY", 86400000), ("HOUR", 3600000), ("MINUTE", 60000), ("SECOND", 1000))
+
+
+def _timeseries(q, span, aggs, sort_names, limit, evals):
+    """Percentiles by a time span as a ``timeseries`` expression. Its window is not in the query: ``JJ_START`` and ``JJ_END`` stand for
+    the workload parameters. Intervals with no documents are dropped, as PPL returns none."""
+    if evals:
+        raise PplUntranslatable("a percentile next to an eval has no form here")
+    unit = next(((name, width) for name, width in _GAP_UNITS if span.millis % width == 0), None)
+    if unit is None:
+        raise PplUntranslatable("a span under a second has no timeseries form")
+    metrics = []
+    for _, expr, _ in aggs:
+        percentile = re.fullmatch(r"PERCENTILE\((.+), ([\d.]+)\)", expr)
+        other = re.fullmatch(r"(COUNT|SUM|MIN|MAX|AVG)\((\*|`?[^`()]+`?)\)|AVG\(CAST\((.+) AS DOUBLE\)\)", expr)
+        if percentile:
+            metrics.append("per(%s,%s)" % (normalize_field_name(_plain_name(percentile.group(1))), percentile.group(2)))
+        elif other:
+            fn = "avg" if other.group(3) else other.group(1).lower()
+            arg = other.group(3) or other.group(2)
+            metrics.append("%s(%s)" % (fn, arg if arg == "*" else normalize_field_name(_plain_name(arg))))
+        else:
+            raise PplUntranslatable("the aggregate %s has no timeseries metric here" % expr)
+    if any(name not in (span.name, span.field) for name, _ in sort_names) or (limit is not None and not sort_names):
+        raise PplUntranslatable("a time series is sorted by its time only")
+    descending = bool(sort_names) and sort_names[0][1]
+    if "count(*)" not in metrics:
+        metrics.append("count(*)")
+    series = ('timeseries(JJ_COLLECTION, q=%s, field=%s, start="JJ_START/DAY", end="JJ_END", gap="+%d%s", format="yyyy-MM-dd HH:mm:ss", %s)'
+              % (_stream_quoted(q), _stream_quoted(span.field), span.millis // unit[1], unit[0], ", ".join(metrics)))
+    kept = "having(%s, gt(count(*),0))" % series
+    by = _stream_quoted("%s %s" % (span.field, "desc" if descending else "asc"))
+    if limit is not None:
+        return "top(n=%d, %s, sort=%s)" % (limit, kept, by)
+    return "sort(%s, by=%s)" % (kept, by) if descending else kept
+
+
+def _timechart(stage):
+    """``timechart span=1h count() by f`` as the ``stats`` it is, without the folding of the series beyond the tenth into OTHER."""
+    m = re.fullmatch(r"timechart\s+span\s*=\s*(\d+\w+)\s+count\(\)\s+by\s+(`[^`]+`|[A-Za-z_@][\w.@]*)", stage.strip(), re.I)
+    if not m:
+        raise PplUntranslatable("only 'timechart span=N count() by field' is read")
+    return "stats count() by span(`@timestamp`, %s), %s" % (m.group(1), m.group(2))
+
+
 def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     """(streaming expression, collection, jinja, sort keys left out) for *query*, ``JJ_COLLECTION`` standing for the collection, or raise
     PplUntranslatable.
@@ -829,7 +991,16 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     ``min`` and ``max`` of a date field go through ``epoch()``, since the metric reads numbers only; the answer is milliseconds since the epoch.
     """
     numeric = set(integer_fields) if numeric_fields is None else set(numeric_fields)
-    collection, jinja, where_raw, group, aggs, fields, sort, limit, offset, evals = _stream_parts(query, integer_fields)
+    stages = [_timechart(stage) if stage.split(" ", 1)[0].lower() == "timechart" else stage for stage in _stages(query)]
+    words = [stage.split(" ", 1)[0].lower() for stage in stages]
+    if "dedup" in words:
+        return _dedup_stream(stages)
+    after = []
+    if "stats" in words:
+        at = words.index("stats")
+        after = [stage.partition(" ")[2] for stage, word in zip(stages[at:], words[at:]) if word == "eval"]
+        stages = [stage for i, (stage, word) in enumerate(zip(stages, words)) if i < at or word != "eval"]
+    collection, jinja, where_raw, group, aggs, fields, sort, limit, offset, evals = _stream_parts(" | ".join(stages), integer_fields)
     if offset is not None:
         raise PplUntranslatable("'head N from M' has no streaming form")
     if not sort and (aggs is None or limit is not None):
@@ -860,7 +1031,11 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         return "top(n=%d, %s, sort=%s)" % (n, inner, _stream_quoted(order)), collection, jinja, []
     if not group and any(expr.startswith("SUM_SHIFTED(") for _, expr, _ in aggs):
         return _shifted_sums(q, aggs, evals, date_fields, sort, limit), collection, jinja, []
-    if not group:
+    # a stats without a group key over an eval, or followed by one, is a rollup over one constant key
+    one_group = not group and (after or any(re.search(r"\((%s)\)" % "|".join(map(re.escape, evals)), expr) for _, expr, _ in aggs or [] if evals))
+    if one_group and (sort or limit is not None):
+        raise PplUntranslatable("a sort or a head after an aggregate without a group key has no streaming form")
+    if not group and not one_group:
         metrics = []
         for _, expr, _ in aggs:
             m = re.fullmatch(r"(COUNT|SUM|MIN|MAX)\((\*|`?[^`()]+`?)\)", expr)
@@ -871,7 +1046,11 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         if limit is not None or sort:
             raise PplUntranslatable("a sort or a head after an aggregate without a group key has no streaming form")
         return "stats(JJ_COLLECTION, q=%s, %s)" % (_stream_quoted(q), ", ".join(metrics)), collection, jinja, []
+    if after and (one_group is False and not group or any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ", "AVG(")) for _, expr, _ in aggs)):
+        raise PplUntranslatable("an eval after this stats has no streaming form here")
     if any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ")) for _, expr, _ in aggs):
+        if len(spans) == 1 and len(keys) == 1:
+            return _timeseries(q, next(iter(spans.values())), aggs, sort_names, limit, evals), collection, jinja, []
         return _facet(q, keys, aggs, sort_names, limit, spans, evals), collection, jinja, []
     metrics, names, metric_fields, epochs, used_evals = [], {}, [], {}, {}
     present, averages = [], {}
@@ -944,16 +1123,23 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         raise PplUntranslatable("the sort is on numeric group keys only, which a streaming sort cannot take")
     order = ",".join(order_parts)
     real = [k for k in keys if k not in spans and k not in case_keys + computed_keys]
-    first = real[0] if real else next(iter(spans.values())).field if spans else case_fields[0]
+    constant = []
+    if one_group:
+        used = metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])]
+        if not used:
+            raise PplUntranslatable("an eval after a stats that reads no field has no streaming form here")
+        keys, constant, first = ["all_rows"], ["1 as all_rows"], used[0]
+    else:
+        first = real[0] if real else next(iter(spans.values())).field if spans else case_fields[0]
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
         _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])])),
         _stream_quoted("%s asc" % first))
-    if epochs or spans or used_evals or case_keys or computed_keys or present:
+    if epochs or spans or used_evals or case_keys or computed_keys or present or constant:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
                                                          + [_eval_expression(n, v) for n, v in used_evals.items()]
                                                          + [_eval_expression(k, evals[k]) for k in case_keys + computed_keys]
-                                                         + list(dict.fromkeys(present))
+                                                         + list(dict.fromkeys(present)) + constant
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
     rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys)), ", ".join(dict.fromkeys(metrics)))
@@ -961,9 +1147,21 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
         rolled = "select(%s, %s)" % (rolled, ", ".join(keys + ["%s as %s" % pair for pair in columns.items()] + list(averages.values())))
     if order:
         rolled = "sort(%s, by=%s)" % (rolled, _stream_quoted(order))
-    if limit is None:
-        return rolled, collection, jinja, left_out
-    return "top(n=%d, %s, sort=%s)" % (n, rolled, _stream_quoted(order)), collection, jinja, left_out
+    if limit is not None:
+        rolled = "top(n=%d, %s, sort=%s)" % (n, rolled, _stream_quoted(order))
+    if after:
+        # the columns take their PPL names here, after the sort, which reads them by the metric names
+        given = {metric: name for name, metric in names.items() if name != "count()"}
+        labels = {metric: given.get(metric, "count" if metric == "count(*)" else re.sub(r"\W+", "_", metric).strip("_"))
+                  for metric in dict.fromkeys(metrics)}
+        columns = {labels[metric]: metric for metric in labels}
+        selected = ([] if one_group else keys) + ["%s as %s" % pair for pair in labels.items()]
+        for item in after:
+            name, _, text = item.partition("=")
+            columns[name.strip()] = _derived(text, columns)
+            selected.append("%s as %s" % (columns[name.strip()], name.strip()))
+        rolled = "select(%s, %s)" % (rolled, ", ".join(selected))
+    return rolled, collection, jinja, left_out
 
 
 def to_select(query, integer_fields=()):
@@ -1003,7 +1201,7 @@ def _collection_text(collection, jinja):
     return "{{ collection_name | default('%s') }}" % collection
 
 
-def request(query, integer_fields=(), numeric_fields=None, date_fields=()):
+def request(query, integer_fields=(), numeric_fields=None, date_fields=(), window=("REPLACE_WITH_START", "REPLACE_WITH_END")):
     """(the path of the raw request, a note or None) for a PPL query: ``/solr/<collection>/sql?stmt=...``, or, for a statement the handler
     cannot run, ``/solr/<collection>/stream?expr=...``."""
     try:
@@ -1028,6 +1226,7 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=()):
             raise PplUntranslatable("%s; a streaming expression was tried too and refused: %s" % (sql_refusal, exc))
         collection = _collection_text(collection, jinja)
         path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
+        path = path.replace("JJ_START", window[0]).replace("JJ_END", window[1])
         note = ("Written as a streaming expression over /export, since Solr's SQL cannot run this statement (%s). The columns are named after "
                 "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL." % sql_refusal)
         if "per(" in expr:

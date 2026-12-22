@@ -97,6 +97,47 @@ class TestPplToSql(unittest.TestCase):
         with self.assertRaises(ppl.PplUntranslatable):
             ppl.request("source = T | eval r = a / b | stats sum(r) as s by k | sort - s")
 
+    def test_dedup_keeps_the_first_document_of_each_key_in_the_order_of_the_sort(self):
+        path, _ = ppl.request("source = T | where isnotnull(m) | sort - `@timestamp`, id | dedup m, code "
+                              "| fields m, code, `@timestamp`, id | sort m, code")
+        expr = unquote_plus(path)
+        self.assertIn('q="m:* AND m:* AND code:*"', expr)
+        self.assertIn('sort="m asc,code asc,@timestamp desc,id asc"', expr)
+        self.assertIn('over="m,code"), by="m asc,code asc")', expr)
+
+    def test_dedup_with_an_option_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | dedup 2 a | fields a")
+
+    def test_an_eval_after_stats_without_a_group_is_computed_over_one_rollup(self):
+        path, _ = ppl.request("source = T | eval e = if(code > 499, 1, 0) | stats count() as total, sum(e) as errors "
+                              "| eval pct = round(errors * 100.0 / total, 4)")
+        expr = unquote_plus(path)
+        self.assertIn('1 as all_rows), over="all_rows", count(*), sum(e)', expr)
+        self.assertIn("count(*) as total, sum(e) as errors", expr)
+        self.assertIn('precision(if(eq(count(*),0),"null",div(mult(sum(e),100.0),if(eq(count(*),0),1,count(*)))),4) as pct', expr)
+
+    def test_an_eval_after_stats_that_reads_an_unknown_name_is_refused(self):
+        with self.assertRaises(ppl.PplUntranslatable):
+            ppl.request("source = T | stats sum(a) as s by k | eval x = s / other | sort - s")
+
+    def test_percentiles_by_a_time_span_are_a_timeseries_over_the_window_of_the_workload(self):
+        path, _ = ppl.request("source = T | stats percentile(x, 99) as p by span(@timestamp, 5m) as b | sort - b",
+                              window=("{{ date_range_start | default('a') }}", "{{ date_range_end | default('b') }}"))
+        self.assertIn("{{ date_range_start | default('a') }}%2FDAY", path)
+        expr = unquote_plus(path)
+        self.assertIn('gap="+5MINUTE"', expr)
+        self.assertIn('per(x,99), count(*)), gt(count(*),0)), by="@timestamp desc")', expr)
+
+    def test_a_timechart_is_a_grouping_by_the_span_and_the_field(self):
+        path, _ = ppl.request("source = T | timechart span=1h count() by code")
+        self.assertIn('over="span,code"', unquote_plus(path))
+
+    def test_a_negative_number_is_escaped_in_a_lucene_query(self):
+        path, _ = ppl.request("source = T | where x != -1 and y in (-2, 3) | stats percentile(z, 50) as p by k")
+        self.assertIn("(x:* -x:\\-1)", unquote_plus(path))
+        self.assertIn("y:(\\-2 OR 3)", unquote_plus(path))
+
     def test_a_like_without_letters_is_a_sql_like(self):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE Code LIKE '%12_4%' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
                          sql("source = T | where like(Code, '%12_4%') | stats count() as c by SearchPhrase | sort - c | head 10"))
@@ -266,7 +307,7 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
 
     def test_conditions_in_the_query_syntax(self):
         expr, _, _ = self._expr("source = T | where x >= 3 and (y = 'p q' or y in ('r','s')) and not z = 'w' and u != '' | sort `@timestamp` | head 3 | fields a")
-        self.assertIn('q="(x:[3 TO *] AND (y:\\"p q\\" OR y:(\\"r\\" OR \\"s\\")) AND (*:* -z:\\"w\\") AND u:*)"', expr)
+        self.assertIn('q="(x:[3 TO *] AND (y:\\"p q\\" OR y:(\\"r\\" OR \\"s\\")) AND (z:* -z:\\"w\\") AND u:*)"', expr)
 
 
 class TestIsNotNullAndASelectionOfEveryField(unittest.TestCase):
@@ -346,9 +387,10 @@ class TestPercentileAndEval(unittest.TestCase):
         self.assertIn("per(lat,95)", expr)
         self.assertIn("bucketSizeLimit=5", expr)
 
-    def test_a_percentile_by_a_span_is_refused_since_the_window_is_not_in_the_query(self):
-        with self.assertRaises(ppl.PplUntranslatable):
-            ppl.request("source = T | stats percentile(lat, 50) as p by span(`@timestamp`, 5m)", set(), {"@timestamp"}, {"@timestamp"})
+    def test_a_percentile_by_a_span_without_a_known_window_is_written_with_markers_to_fill_in(self):
+        path, _ = ppl.request("source = T | stats percentile(lat, 50) as p by span(`@timestamp`, 5m)", set(), {"@timestamp"}, {"@timestamp"})
+        self.assertIn("REPLACE_WITH_START", path)
+        self.assertIn("REPLACE_WITH_END", path)
 
     def test_an_if_eval_summed_in_a_grouping_is_a_computed_column(self):
         expr, _ = self._expr("source = T | eval bad = if(code >= 400, 1, 0) | stats count() as n, sum(bad) as e by span(`@timestamp`, 1h) as hour | sort hour")
@@ -356,9 +398,9 @@ class TestPercentileAndEval(unittest.TestCase):
         self.assertIn("sum(bad)", expr)
         self.assertIn('fl="code,@timestamp"', expr)
 
-    def test_an_eval_after_stats_is_refused(self):
-        with self.assertRaises(ppl.PplUntranslatable):
-            ppl.request("source = T | stats count() as n, sum(x) as s | eval r = round(s * 100.0 / n, 4)")
+    def test_an_eval_after_stats_without_a_group_is_written(self):
+        path, _ = ppl.request("source = T | stats count() as n, sum(x) as s | eval r = round(s * 100.0 / n, 4)")
+        self.assertIn("count(*) as n, sum(x) as s, precision(", unquote_plus(path))
 
 
 class TestFormsThatOpenedTheBig5Operations(unittest.TestCase):

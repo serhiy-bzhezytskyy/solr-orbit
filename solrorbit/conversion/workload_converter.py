@@ -52,7 +52,7 @@ from .field import normalize_field_name
 from . import ppl
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
 from .ingest import GEOIP_CONFIGSET_SUFFIX, GEOIP_DATABASE_DEFAULT, GEOIP_DATABASE_PROPERTY, UnsupportedPipeline, handler_name, pipeline_chain, uses_geoip
-from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
+from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
 
@@ -1239,6 +1239,8 @@ _BOUND_DEFAULTS = {"noaa": {"date_range_start": "1997-05-19T00:00:00Z", "date_ra
                             "metrics_size_histogram_start": "1000", "metrics_size_histogram_end": "10000"},
                    "http_logs": {"date_range_start": "1998-04-30T19:00:00Z", "date_range_end": "1998-06-14T21:00:00Z",
                                  "size_histogram_start": "0", "size_histogram_end": "2891900"},
+                   # the first and last day of the hosted corpus's 56,048,585 documents
+                   "elb_logs": {"date_range_start": "2026-09-14T00:00:00Z", "date_range_end": "2026-10-10T00:00:00Z"},
                    "nested": {"date_range_start": "2008-07-01T00:00:00Z", "date_range_end": "2016-04-01T00:00:00Z"},
                    "pmc": {"date_range_start": "2006-02-01T00:00:00Z", "date_range_end": "2016-05-01T00:00:00Z"}}
 
@@ -4892,7 +4894,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
             try:
                 numeric = {name for (_, name), kind in _field_types.items() if kind in ("pint", "plong", "pfloat", "pdouble", "pdate")}
                 dates = {name for (_, name), kind in _field_types.items() if kind == "pdate"}
-                sql_path, note = ppl.request(query, integers, numeric, dates)
+                window = (_bound_param("date_range_start", "REPLACE_WITH_START"), _bound_param("date_range_end", "REPLACE_WITH_END"))
+                sql_path, note = ppl.request(query, integers, numeric, dates, window)
             except ppl.PplUntranslatable as exc:
                 reason = "%s; its statement in Solr's SQL was tried and refused: %s" % (_PPL_REASON, exc)
             else:
