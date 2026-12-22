@@ -3975,6 +3975,18 @@ class TestParameterFilesOfWhatIsLeftOut(unittest.TestCase):
         self.assertEqual(["no-vector.json", "same.json"], sorted(os.listdir(os.path.join(out, "params"))))
 
 
+class TestDataListLineEnds(unittest.TestCase):
+    def test_a_csv_is_copied_with_one_kind_of_line_end(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [], "operations": [], "challenges": []}, f)
+        with open(os.path.join(src, "queries.csv"), "wb") as f:
+            f.write(b"a,b\r\nc,d\r\n")
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "queries.csv"), "rb") as f:
+            self.assertEqual(b"a,b\nc,d\n", f.read())
+
+
 class TestFastIndexSettings(unittest.TestCase):
     SOLRCONFIG = ("<config>\n  <updateHandler class=\"solr.DirectUpdateHandler2\">\n    <autoCommit>\n"
                   "      <maxTime>${solr.autoCommit.maxTime:15000}</maxTime>\n      <openSearcher>false</openSearcher>\n"

@@ -5157,6 +5157,11 @@ def _copy_auxiliary_files(source_dir: str, output_dir: str, skip_files: set = No
                 try:
                     if filename.endswith(".py") and _copy_python_with_licence(src_path, dst_path):
                         continue
+                    # a data list keeps one kind of line end: upstream's carry CRLF, which a checkout of the workloads does not
+                    if filename.endswith(".csv"):
+                        with open(src_path, "rb") as source, open(dst_path, "wb") as target:
+                            target.write(source.read().replace(b"\r\n", b"\n"))
+                        continue
                     shutil.copy2(src_path, dst_path)
                 except OSError as exc:
                     logger.warning("Could not copy '%s': %s", src_path, exc)
