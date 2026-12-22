@@ -269,6 +269,11 @@ def _quoted(value):
     return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _stream_quoted(value):
+    """A quoted parameter of a streaming expression: its parser turns ``\\"`` into a quote and leaves every other backslash alone."""
+    return '"%s"' % value.replace('"', '\\"')
+
+
 def _regex_of_like(pattern):
     """A Lucene regular expression for a LIKE pattern; PPL's ``like`` ignores case, so a letter becomes ``[xX]``."""
     out = []
@@ -634,7 +639,7 @@ def _case_expression(name, case):
     for conds, label in reversed(case.arms):
         tests = ["%s(%s,%s)" % (_EVAL_FUNCTIONS[op], field, number) for field, op, number in conds]
         test = tests[0] if len(tests) == 1 else "and(%s)" % ",".join(tests)
-        out = 'if(%s,"%s",%s)' % (test, label.replace("\\", "\\\\").replace('"', '\\"'), out)
+        out = "if(%s,%s,%s)" % (test, _stream_quoted(label), out)
     return "%s as %s" % (out, name)
 
 
@@ -682,7 +687,7 @@ def _facet(q, keys, aggs, sort_names, limit, spans, evals):
             raise PplUntranslatable("a head without a sort has no facet form")
         order = ["%s asc" % keys[0]]
     return 'facet(JJ_COLLECTION, q=%s, buckets=%s, bucketSorts=%s, bucketSizeLimit=%d, %s)' % (
-        _quoted(q), _quoted(",".join(keys)), _quoted(",".join(order)), limit if limit is not None else -1, ", ".join(metrics))
+        _stream_quoted(q), _stream_quoted(",".join(keys)), _stream_quoted(",".join(order)), limit if limit is not None else -1, ", ".join(metrics))
 
 
 def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
@@ -720,8 +725,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
             raise PplUntranslatable("a selection of every field has no stable form: name the fields")
         wanted = [normalize_field_name(_plain_name(f)) for f in fields]
         order = ",".join("%s %s" % (name, "desc" if desc else "asc") for name, desc in sort_names)
-        inner = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_quoted(q), _quoted(_fl(wanted + [s for s, _ in sort_names])), _quoted(order))
-        return "top(n=%d, %s, sort=%s)" % (n, inner, _quoted(order)), collection, jinja, []
+        inner = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (_stream_quoted(q), _stream_quoted(_fl(wanted + [s for s, _ in sort_names])), _stream_quoted(order))
+        return "top(n=%d, %s, sort=%s)" % (n, inner, _stream_quoted(order)), collection, jinja, []
     if not group:
         metrics = []
         for _, expr, _ in aggs:
@@ -732,7 +737,7 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
             metrics.append("%s(%s)" % (m.group(1).lower(), arg))
         if limit is not None or sort:
             raise PplUntranslatable("a sort or a head after an aggregate without a group key has no streaming form")
-        return "stats(JJ_COLLECTION, q=%s, %s)" % (_quoted(q), ", ".join(metrics)), collection, jinja, []
+        return "stats(JJ_COLLECTION, q=%s, %s)" % (_stream_quoted(q), ", ".join(metrics)), collection, jinja, []
     if any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ")) for _, expr, _ in aggs):
         return _facet(q, keys, aggs, sort_names, limit, spans, evals), collection, jinja, []
     metrics, names, metric_fields, epochs, used_evals = [], {}, [], {}, {}
@@ -778,8 +783,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
     real = [k for k in keys if k not in spans and k not in case_keys]
     first = real[0] if real else next(iter(spans.values())).field if spans else case_fields[0]
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
-        _quoted(q), _quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [v[0] for v in used_evals.values()])),
-        _quoted("%s asc" % first))
+        _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [v[0] for v in used_evals.values()])),
+        _stream_quoted("%s asc" % first))
     if epochs or spans or used_evals or case_keys:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
@@ -787,12 +792,12 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=()):
                                                          + [_eval_expression(k, evals[k]) for k in case_keys]
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
-    rolled = "hashRollup(%s, over=%s, %s)" % (search, _quoted(",".join(keys)), ", ".join(metrics))
+    rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys)), ", ".join(metrics))
     if order:
-        rolled = "sort(%s, by=%s)" % (rolled, _quoted(order))
+        rolled = "sort(%s, by=%s)" % (rolled, _stream_quoted(order))
     if limit is None:
         return rolled, collection, jinja, left_out
-    return "top(n=%d, %s, sort=%s)" % (n, rolled, _quoted(order)), collection, jinja, left_out
+    return "top(n=%d, %s, sort=%s)" % (n, rolled, _stream_quoted(order)), collection, jinja, left_out
 
 
 def to_select(query, integer_fields=()):

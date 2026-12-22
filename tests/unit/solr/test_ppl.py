@@ -15,6 +15,8 @@
 import unittest
 import urllib.parse
 
+from urllib.parse import unquote_plus
+
 from solrorbit.conversion import ppl
 
 
@@ -44,6 +46,14 @@ class TestPplToSql(unittest.TestCase):
             sql("source = T | where like(Title, '%Google%') | stats count() as c by SearchPhrase | sort - c | head 10")
         with self.assertRaises(ppl.PplNeedsStream):
             sql("source = T | where not like(URL, '%.google.%') | stats count() as c by SearchPhrase | sort - c | head 10")
+
+    def test_a_regular_expression_keeps_one_backslash_in_a_streaming_expression(self):
+        """The expression parser turns \\" into a quote and leaves a backslash as it is, so a doubled one reaches Lucene doubled
+        and ``URL:/.*\\.google.*/`` then asks for a backslash in the URL."""
+        path, _ = ppl.request("source = T | where not like(URL, '%.a-b%') | stats count() as c, dc(UserID) by SearchPhrase | sort - c | head 10")
+        self.assertIn("/stream?", path)
+        self.assertIn("URL:/.*\\.[aA]\\-[bB].*/", unquote_plus(path))
+        self.assertNotIn("\\\\", unquote_plus(path))
 
     def test_a_like_without_letters_is_a_sql_like(self):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE Code LIKE '%12_4%' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
