@@ -1148,6 +1148,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     issues.extend(take_translation_notes())
     issues.extend(_rename_index_name_parameter(output_dir))
     issues.extend(_parameterise_collection_name(output_dir))
+    _drop_index_body_parameter(output_dir)
     _leave_out_parameter_files_without_counterpart(output_dir, skipped)
     _pass_ef_search_to_vector_search(output_dir)
     if workload_params:
@@ -2298,6 +2299,33 @@ def _in_collections_block(text: str, pattern, replace) -> str:
     """Apply *pattern* only inside the ``"collections": [...]`` array of a workload.json: a corpus can carry the same name as its collection."""
     block = re.compile(r'("collections"\s*:\s*\[)(.*?)(\])', re.S)
     return block.sub(lambda m: m.group(1) + pattern.sub(replace, m.group(2)) + m.group(3), text, count=1)
+
+
+_INDEX_BODY_PARAM_LINE = re.compile(r'^[ \t]*"target_index_body"[ \t]*:[ \t]*"[^"\n]*",?[ \t]*\n', re.MULTILINE)
+_EMPTY_INDEX_BODY_IF = re.compile(r'[ \t]*\{%-?\s*if target_index_body is defined\s*-?%\}\s*\{%-?\s*endif\s*-?%\}[ \t]*\n')
+
+
+def _drop_index_body_parameter(output_dir: str):
+    """Remove ``target_index_body``, the path of an OpenSearch index body, from the parameter files and the schedules.
+
+    The index bodies are not copied (Solr reads the config set generated from them) and no Python file of a workload reads the
+    parameter, so what it names is a file that is not there and the parameter changes nothing. Left in a schedule as
+    ``"{{ target_index_body }}"`` it would also make the schedule need a parameter nothing else uses.
+    """
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            if "target_index_body" not in text:
+                continue
+            new_text = _EMPTY_INDEX_BODY_IF.sub("", _INDEX_BODY_PARAM_LINE.sub("", text))
+            if new_text != text:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
 
 
 def _parameterise_collection_name(output_dir: str) -> list:

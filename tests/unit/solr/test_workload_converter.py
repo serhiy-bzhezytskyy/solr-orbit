@@ -7326,3 +7326,38 @@ class TestTemplatedIndexBodyIsNotCopied(unittest.TestCase):
         text = '{{ self.__init__.__globals__ }}{"settings": {}}'
         copied = self._copy({"indices/hostile.json": text})
         self.assertIn(os.path.join("indices", "hostile.json"), copied)
+
+
+class TestIndexBodyParameterIsDropped(unittest.TestCase):
+    """target_index_body names an OpenSearch index body that is not copied and that no Python file reads."""
+
+    def _run(self, files):
+        with tempfile.TemporaryDirectory() as out:
+            for name, text in files.items():
+                with open(os.path.join(out, name), "w") as f:
+                    f.write(text)
+            convert_module._drop_index_body_parameter(out)
+            result = {}
+            for name in files:
+                with open(os.path.join(out, name)) as f:
+                    result[name] = f.read()
+            return result
+
+    def test_removed_from_a_parameter_file_in_the_middle_and_at_the_end(self):
+        out = self._run({"a.json": '{\n  "x": 1,\n  "target_index_body": "indices/a.json",\n  "y": 2\n}\n',
+                         "b.json": '{\n  "x": 1,\n  "target_index_body": "indices/a.json"\n}\n'.replace('1,\n', '1\n,\n')})
+        self.assertEqual(json.loads(out["a.json"]), {"x": 1, "y": 2})
+        self.assertNotIn("target_index_body", out["b.json"])
+
+    def test_removed_from_a_schedule_with_and_without_its_if_block(self):
+        text = ('{\n  "k": 1,\n  "target_index_body": "{{ target_index_body }}",\n  {% if target_index_body is defined %}\n'
+                '  "target_index_body": "{{ target_index_body }}",\n  {% endif %}\n  "field": "f"\n}\n')
+        out = self._run({"s.json": text})["s.json"]
+        self.assertNotIn("target_index_body", out)
+        self.assertIn('"k": 1', out)
+        self.assertIn('"field": "f"', out)
+        self.assertNotIn("{%", out)
+
+    def test_other_parameters_are_kept(self):
+        text = '{\n  "train_index_body": "x",\n  "target_index_name": "t"\n}\n'
+        self.assertEqual(self._run({"p.json": text})["p.json"], text)
