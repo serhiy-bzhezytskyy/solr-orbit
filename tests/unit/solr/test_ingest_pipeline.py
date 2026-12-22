@@ -23,7 +23,7 @@ import tempfile
 import unittest
 
 from solrorbit.conversion import workload_converter as convert_module
-from solrorbit.conversion.ingest import UnsupportedPipeline, expand_grok, handler_name, pipeline_chain
+from solrorbit.conversion.ingest import UnsupportedPipeline, expand_grok, handler_name, pipeline_chain, uses_geoip
 
 LINE_PATTERN = (r'%{IPORHOST:clientip} %{HTTPDUSER} %{USER} \[%{TIMESTAMP_ISO8601:@timestamp}\] "(?:%{WORD} %{NOTSPACE:request}'
                 r'(?: HTTP/%{NUMBER})?|%{DATA})" %{NUMBER:status} (?:%{NUMBER:size}|-)')
@@ -98,19 +98,29 @@ class TestPipelineChain(unittest.TestCase):
             ({"grok": {"field": "m", "patterns": ["%{WORD:a}"], "ignore_missing": True}}, "options"),
             ({"grok": {"field": "m", "patterns": ["%{WORD:a}", "%{WORD:b}"]}}, "more than one pattern"),
             ({"grok": {"field": "m", "patterns": ["%{WORD}"]}}, "no capture"),
-            ({"geoip": {"field": "clientip"}}, "geoip"),
+            ({"geoip": {"field": "clientip", "target_field": "x"}}, "options"),
+            ({"geoip": {"field": "clientip", "properties": ["city_name"]}}, "other properties"),
             ({"set": {"field": "a", "value": 1}}, "'set' processor"),
         ]
         for processor, reason in cases:
             with self.assertRaisesRegex(UnsupportedPipeline, reason):
                 pipeline_chain("p", {"processors": [processor]}, {})
 
-    def test_the_geoip_refusal_is_specific_and_an_unknown_processor_is_not(self):
-        with self.assertRaises(UnsupportedPipeline) as geo:
-            pipeline_chain("p", {"processors": [{"geoip": {"field": "a"}}]}, {})
+    def test_geoip_is_the_class_of_the_workload_with_the_database_of_the_user(self):
+        body = {"processors": [{"geoip": {"field": "clientip", "properties": ["city_name", "country_name", "location"]}}]}
+        xml = pipeline_chain("g", body, {})
+        self.assertIn('<processor class="org.solrorbit.geoip.GeoIpUpdateProcessorFactory">', xml)
+        self.assertIn("${geoip.database:/opt/geoip/GeoLite2-City.mmdb}", xml)
+        self.assertIn('<str name="fieldName">clientip</str>', xml)
+        self.assertTrue(uses_geoip(body))
+        self.assertFalse(uses_geoip(self.GROK))
+
+    def test_a_refusal_of_a_known_kind_is_specific_and_an_unknown_processor_is_not(self):
+        with self.assertRaises(UnsupportedPipeline) as known:
+            pipeline_chain("p", {"processors": [{"geoip": {"field": "a", "target_field": "x"}}]}, {})
         with self.assertRaises(UnsupportedPipeline) as other:
             pipeline_chain("p", {"processors": [{"text_embedding": {}}]}, {})
-        self.assertTrue(geo.exception.specific)
+        self.assertTrue(known.exception.specific)
         self.assertFalse(other.exception.specific)
 
     def test_the_handler_name_keeps_only_safe_characters(self):
@@ -126,7 +136,7 @@ class TestBulkThroughAChain(unittest.TestCase):
     def test_collecting_sorts_the_pipelines(self):
         convert_module._collect_ingest_pipelines({"x": [
             {"operation-type": "put-pipeline", "id": "ok", "body": {"processors": [{"grok": {"field": "m", "patterns": ["%{WORD:a}"]}}]}},
-            {"operation-type": "put-pipeline", "id": "geo", "body": {"processors": [{"geoip": {"field": "ip"}}]}},
+            {"operation-type": "put-pipeline", "id": "geo", "body": {"processors": [{"geoip": {"field": "ip", "target_field": "x"}}]}},
             {"operation-type": "put-pipeline", "id": "embed", "body": {"processors": [{"text_embedding": {"field_map": {"a": "b"}}}]}}]})
         self.assertEqual({"ok"}, set(convert_module._ingest_chains))
         self.assertEqual({"geo"}, set(convert_module._ingest_refused))
@@ -139,11 +149,11 @@ class TestBulkThroughAChain(unittest.TestCase):
         self.assertNotIn("pipeline", op)
 
     def test_a_bulk_of_a_pipeline_without_a_chain_is_left_out_with_the_reason(self):
-        convert_module._ingest_refused["g"] = "its geoip processor looks an address up"
+        convert_module._ingest_refused["g"] = "its geoip processor has options"
         skipped = []
         op = {"name": "idx-g", "operation-type": "bulk", "bulk-size": 10, "pipeline": "g"}
         self.assertFalse(convert_module._convert_operation(op, [], skipped, "", ""))
-        self.assertIn("geoip processor looks an address up", convert_module._excluded_operations["idx-g"])
+        self.assertIn("geoip processor has options", convert_module._excluded_operations["idx-g"])
 
 
 class TestTaskOfATemplatedOperationName(unittest.TestCase):
@@ -163,3 +173,60 @@ class TestTaskOfATemplatedOperationName(unittest.TestCase):
             kept = f.read()
         self.assertNotIn("create-x-", kept)
         self.assertIn("index-{{ p | default('base') }}-pipeline", kept)
+
+
+class TestGeoipConfigSets(unittest.TestCase):
+    """A chain that names the class of the workload loads only on a node that has it, and a config set that does not load fails the creation
+    of the collection: those chains are in config sets of their own, which the procedure takes when the pipeline is chosen."""
+
+    def setUp(self):
+        self.addCleanup(convert_module._geoip_operations.clear)
+
+    def test_the_procedure_takes_the_variant_for_the_value_that_names_the_geoip_operation(self):
+        convert_module._geoip_operations.add("index-with-ingest-geoip-pipeline")
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures"))
+        path = os.path.join(out, "test_procedures", "default.json")
+        with open(path, "w") as f:
+            f.write('[{"name": "p", "schedule": [\n{{ benchmark.collect(parts="../common_operations/delete_collection.json") }},\n'
+                    '{{ benchmark.collect(parts="../common_operations/create_collection.json") }},\n'
+                    '{"operation": "index-with-ingest-{{ingest_pipeline | default(\'baseline\')}}-pipeline"}]}]')
+        convert_module._take_geoip_configsets(out)
+        with open(path) as f:
+            text = f.read()
+        one = ('{% if ingest_pipeline is defined and (ingest_pipeline == "geoip") %}{% with configset_suffix="_geoip" %}'
+               '{{ benchmark.collect(parts="../common_operations/@@_collection.json") }}{% endwith %}{% else %}'
+               '{{ benchmark.collect(parts="../common_operations/@@_collection.json") }}{% endif %}')
+        self.assertIn(one.replace("@@", "delete"), text)
+        self.assertIn(one.replace("@@", "create"), text)
+
+    def test_a_procedure_without_a_templated_geoip_operation_is_left_as_it_is(self):
+        convert_module._geoip_operations.add("index-with-ingest-geoip-pipeline")
+        out = tempfile.mkdtemp()
+        os.makedirs(os.path.join(out, "test_procedures"))
+        path = os.path.join(out, "test_procedures", "default.json")
+        text = ('[{"name": "p", "schedule": [\n{{ benchmark.collect(parts="../common_operations/create_collection.json") }},\n'
+                '{"operation": "index-with-ingest-{{ingest_pipeline | default(\'baseline\')}}-other"}]}]')
+        with open(path, "w") as f:
+            f.write(text)
+        convert_module._take_geoip_configsets(out)
+        with open(path) as f:
+            self.assertEqual(text, f.read())
+
+    def test_the_geoip_chain_is_only_in_the_variant_of_the_config_set(self):
+        pipelines = {"g": {"processors": [{"geoip": {"field": "clientip"}}]},
+                     "b": {"processors": [{"uppercase": {"field": "nothing", "ignore_missing": True}}]}}
+        self.addCleanup(convert_module._ingest_chains.clear)
+        convert_module._ingest_chains.update(pipelines)
+        out = tempfile.mkdtemp()
+        convert_module._generate_configset("c", {"clientip": {"type": "keyword"}}, out)
+        with open(os.path.join(out, "configsets", "c", "solrconfig.xml")) as f:
+            plain = f.read()
+        with open(os.path.join(out, "configsets", "c_geoip", "solrconfig.xml")) as f:
+            variant = f.read()
+        self.assertNotIn("GeoIpUpdateProcessorFactory", plain)
+        self.assertNotIn("/update/g", plain)
+        self.assertIn('name="/update/b"', plain)
+        self.assertIn("GeoIpUpdateProcessorFactory", variant)
+        self.assertIn('name="/update/b"', variant)
+        self.assertTrue(os.path.isfile(os.path.join(out, "configsets", "c_geoip", "schema.xml")))

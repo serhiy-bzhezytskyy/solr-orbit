@@ -51,7 +51,7 @@ from .detector import is_opensearch_workload
 from .field import normalize_field_name
 from . import ppl
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
-from .ingest import UnsupportedPipeline, handler_name, pipeline_chain
+from .ingest import GEOIP_CONFIGSET_SUFFIX, GEOIP_DATABASE_DEFAULT, GEOIP_DATABASE_PROPERTY, UnsupportedPipeline, handler_name, pipeline_chain, uses_geoip
 from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
@@ -461,6 +461,8 @@ _search_pipeline_bodies = {}
 # The ingest pipelines of the workload that have an update chain (id -> body), and the reason of each that has none (id -> reason)
 _ingest_chains = {}
 _ingest_refused = {}
+# The names of the bulk operations that index through a pipeline whose chain needs a class of the workload's own (geoip)
+_geoip_operations = set()
 # whether a file of the workload holds a hybrid query, which the handler of the config set answers
 _hybrid_workload = [False]
 
@@ -1021,6 +1023,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _search_pipeline_bodies.clear()
     _ingest_chains.clear()
     _ingest_refused.clear()
+    _geoip_operations.clear()
     _hybrid_workload[0] = _has_hybrid_query(source_dir)
     set_search_pipelines({})
     _transforms.clear()
@@ -1146,6 +1149,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _add_expressions_to_configset(output_dir)
 
     _rename_setup_parts(output_dir, issues)
+    _take_geoip_configsets(output_dir)
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped, issues)
@@ -1681,6 +1685,12 @@ def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, 
                                   f"--solr-modules=language-models and upload that model to /schema/text-to-vector-model-store before indexing")
         except Exception as exc:
             issues.append(f"Could not generate schema for collection '{collection_name}': {exc}")
+    for pipeline_id, body in _ingest_chains.items():
+        if uses_geoip(body):
+            issues.append(f"ingest pipeline '{pipeline_id}': its geoip processor is the class org.solrorbit.geoip.GeoIpUpdateProcessorFactory of the "
+                          f"workload (source in _tools/geoip), and sits in the config sets named <collection>{GEOIP_CONFIGSET_SUFFIX} that the procedure takes "
+                          f"when the pipeline is chosen: the node needs a module that holds its jar and MaxMind's reader (SOLR_MODULES), "
+                          f"and the database file, named by -D{GEOIP_DATABASE_PROPERTY} (default {GEOIP_DATABASE_DEFAULT})")
 
 
 def _rewrite_collection_entries(text: str):
@@ -2063,12 +2073,11 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str,
         _collections_with_objects.add(collection_name)
     solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects, embeddings=embeddings,
                                          combiner=_hybrid_workload[0])
-    if _ingest_chains:
-        types = {name: definition.get("type") for name, definition in field_defs.items()}
-        solrconfig_xml = solrconfig_xml.replace(
-            "</config>", "".join(pipeline_chain(pid, body, types, field_defs) for pid, body in _ingest_chains.items()) + "</config>")
+    types = {name: definition.get("type") for name, definition in field_defs.items()}
+    plain = "".join(pipeline_chain(pid, body, types, field_defs) for pid, body in _ingest_chains.items() if not uses_geoip(body))
+    with_class = "".join(pipeline_chain(pid, body, types, field_defs) for pid, body in _ingest_chains.items() if uses_geoip(body))
     with open(os.path.join(configset_dir, "solrconfig.xml"), "w", encoding="utf-8") as f:
-        f.write(solrconfig_xml)
+        f.write(solrconfig_xml.replace("</config>", plain + "</config>") if plain else solrconfig_xml)
 
     # Write required text analysis resource files
     for aux_file, content in [
@@ -2077,6 +2086,14 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str,
     ]:
         with open(os.path.join(configset_dir, aux_file), "w", encoding="utf-8") as f:
             f.write(content)
+
+    if with_class:
+        # a chain that names a class of the workload's own does not load on a node without it, and a config set that does not load fails the
+        # creation of the collection: the chains go to a config set of their own, which the procedure that needs them names by a suffix
+        variant = configset_dir + GEOIP_CONFIGSET_SUFFIX
+        shutil.copytree(configset_dir, variant, dirs_exist_ok=True)
+        with open(os.path.join(variant, "solrconfig.xml"), "w", encoding="utf-8") as f:
+            f.write(solrconfig_xml.replace("</config>", plain + with_class + "</config>"))
 
     logger.info("Generated configset for collection '%s' at: %s", collection_name, configset_dir)
     return configset_dir
@@ -4100,6 +4117,47 @@ _PIPELINE_REASON = ("its tasks pass a search pipeline and the operations that cr
 _INLINE_TASK = re.compile(r'\{\s*"operation"\s*:\s*\{\s*"operation-type"\s*:\s*"([^"]+)"')
 
 
+def _take_geoip_configsets(output_dir: str):
+    """In a procedure whose templated operation names one of the operations that index through the geoip chain for some value of a
+    parameter, delete and create the collections with the config sets of the geoip variant when the parameter has that value (the
+    delete names the config set it deletes, so the two steps name the same one)."""
+    if not _geoip_operations:
+        return
+    folder = os.path.join(output_dir, "test_procedures")
+    collect = re.compile(r'\{\{\s*benchmark\.collect\(parts="[^"]*(?:create|delete)_collection\.json"\)\s*\}\}')
+    templated = re.compile(r'"operation"\s*:\s*"([^"{}]*\{\{[^"]*\}\}[^"]*)"')
+    tag = re.compile(r"\{\{\s*(\w+)\s*(?:\|[^}]*)?\}\}")
+    for root, _dirs, files in os.walk(folder) if os.path.isdir(folder) else []:
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            new_text = text
+            for task in templated.finditer(text):
+                template = task.group(1)
+                parameters = tag.findall(template)
+                if len(parameters) != 1:
+                    continue
+                pieces = tag.split(template)  # [before, parameter, after]
+                regex = re.compile(re.escape(pieces[0]) + r'(?P<value>[^"]+?)' + re.escape(pieces[2]))
+                values = [m.group("value") for name in _geoip_operations if (m := regex.fullmatch(name))]
+                at = new_text.find(template)
+                start = new_text.rfind('"schedule"', 0, at)
+                steps = [m for m in collect.finditer(new_text) if start < m.start() and m.end() <= at]
+                if not values or not steps:
+                    continue
+                condition = f"{parameters[0]} is defined and (" + " or ".join(f'{parameters[0]} == "{value}"' for value in values) + ")"
+                for step in reversed(steps):
+                    whole = step.group(0)
+                    new_text = (new_text[:step.start()] + "{% if " + condition + ' %}{% with configset_suffix="' + GEOIP_CONFIGSET_SUFFIX +
+                                '" %}' + whole + "{% endwith %}{% else %}" + whole + "{% endif %}" + new_text[step.end():])
+            if new_text != text:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
+
+
 def _default_name(template: str) -> str:
     """The name a template of an operation stands for when its parameters have their defaults."""
     return re.sub(r"\{\{[^}]*?default\(\s*'([^']*)'\s*\)\s*\}\}", r"\1", template)
@@ -4602,6 +4660,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     # a bulk through an ingest pipeline is indexed by the handler of the chain that carries the pipeline; one with no chain would index plainly
     if op_type == "bulk" and op.get("pipeline") in _ingest_chains:
+        if uses_geoip(_ingest_chains[op["pipeline"]]):
+            _geoip_operations.add(op["name"])
         op["update-handler"] = handler_name(op.pop("pipeline"))
     elif op_type == "bulk" and op.get("pipeline") in _ingest_refused:
         return _exclude(op, f"it indexes through the ingest pipeline '{op['pipeline']}': {_ingest_refused[op['pipeline']]}", skipped)

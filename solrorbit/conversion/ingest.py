@@ -21,6 +21,9 @@ Two kinds of pipeline have one that holds the same fields, and the conversion ca
   (``CloneField``), cuts the capture out of each copy with a ``RegexReplace`` whose pattern is the grok pattern expanded to a regular
   expression and whose replacement is the group of that capture, drops the copies that matched nothing (``RemoveBlankField``) and, for a
   capture that lands in a date field, parses the date (``ParseDateField``).
+* ``geoip`` of a field with the three properties city_name, country_name and location: a processor of the workload's own (``GEOIP_CLASS``,
+  the source is shipped with the workload), which needs MaxMind's reader on the node and a database file named by the system property
+  ``geoip.database``.
 * ``uppercase`` of a field the schema does not have, with ``ignore_missing``: OSB's baseline for the cost of a pipeline, a processor that
   changes nothing. The chain holds a processor that matches no field.
 
@@ -167,6 +170,21 @@ _CHAIN_END = ('    <processor class="solr.LogUpdateProcessorFactory"/>\n'
 _DATE_FORMATS = ("yyyy-MM-dd'T'HH:mm:ssXXX",)
 
 
+_GEOIP_PROPERTIES = {"city_name", "country_name", "location"}
+# The class that stands for OpenSearch's geoip processor, the system property that names the database file, and the path it has when the
+# property is not set
+GEOIP_CLASS = "org.solrorbit.geoip.GeoIpUpdateProcessorFactory"
+GEOIP_DATABASE_PROPERTY = "geoip.database"
+GEOIP_DATABASE_DEFAULT = "/opt/geoip/GeoLite2-City.mmdb"
+# The suffix of the config sets that hold the chains which need that class
+GEOIP_CONFIGSET_SUFFIX = "_geoip"
+
+
+def uses_geoip(body: dict) -> bool:
+    """Whether a pipeline body has a geoip processor."""
+    return any(isinstance(p, dict) and "geoip" in p for p in body.get("processors") or [])
+
+
 def handler_name(pipeline_id: str) -> str:
     """The update handler that applies the chain of a pipeline: a request to it indexes the documents through the chain."""
     return "update/" + re.sub(r"[^A-Za-z0-9_.-]", "_", pipeline_id)
@@ -213,8 +231,15 @@ def pipeline_chain(pipeline_id: str, body: dict, field_types: dict, known_fields
                 raise UnsupportedPipeline("its uppercase processor changes a field of the schema; Solr has no stock processor that upper-cases a value")
             steps.append(f'    <processor class="solr.IgnoreFieldUpdateProcessorFactory"><str name="fieldName">{_xml(options["field"])}</str></processor>\n')
         elif kind == "geoip":
-            raise UnsupportedPipeline("its geoip processor looks an address up in a database; Solr has no stock update processor that does, "
-                                      "and a processor of our own needs a jar on the node")
+            extra = set(options) - {"field", "properties"}
+            if extra:
+                raise UnsupportedPipeline("its geoip processor has options (" + ", ".join(sorted(extra)) + ") the chain does not carry")
+            if set(options.get("properties") or _GEOIP_PROPERTIES) != _GEOIP_PROPERTIES:
+                raise UnsupportedPipeline("its geoip processor keeps other properties than city_name, country_name and location")
+            # Solr has no stock processor that looks an address up in a GeoIP database: this is the class of the workload's own (the
+            # source is in the _tools folder of the workload) and it needs MaxMind's reader on the node and the database file of the user
+            steps.append(f'    <processor class="{GEOIP_CLASS}"><str name="database">${{{GEOIP_DATABASE_PROPERTY}:{GEOIP_DATABASE_DEFAULT}}}</str>'
+                         f'<str name="fieldName">{_xml(options["field"])}</str></processor>\n')
         else:
             raise UnsupportedPipeline(f"its '{kind}' processor has no counterpart among the update processors of Solr", specific=False)
     for name in dates:
