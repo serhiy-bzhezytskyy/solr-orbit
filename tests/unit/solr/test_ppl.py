@@ -359,9 +359,46 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
         self.assertIn("min(ts_timestamp)", expr)
         self.assertIn("q=\"@timestamp:{2026-01-01T00:00:00Z TO *]\"", expr)
 
-    def test_a_head_with_an_offset_has_no_streaming_form(self):
-        with self.assertRaises(ppl.PplUntranslatable):
-            ppl.request("source = T | stats count() as c by a, b | sort - c, a | head 5 from 5", {"a"}, {"a"})
+    def test_a_head_with_an_offset_returns_the_rows_up_to_the_page(self):
+        path, note = ppl.request("source = T | eval d = u | stats count() as c by a, d | sort - c, a, d | head 5 from 10", {"a"}, {"a"})
+        expr = unquote_plus(path)
+        self.assertIn("top(n=15, ", expr)
+        # a missing numeric key sorts first, as PPL's null does, and the key itself is not rewritten: an evaluator makes it a double
+        self.assertIn('sort="count(*) desc,a_set asc,a asc,d asc"', expr)
+        self.assertIn("if(isNull(a),0,1) as a_set", expr)
+        self.assertIn('over="a,d,a_set"', expr)
+        self.assertNotIn("coalesce(a", expr)
+        self.assertIn("u as d", expr)
+        self.assertIn("last 5", note)
+
+    def test_a_case_may_give_a_field_and_an_else(self):
+        path, _ = ppl.request("source = T | eval s = case(e = 0 and v > 2, r else '') | stats count() as c by s | sort - c, s | head 10")
+        expr = unquote_plus(path)
+        # a document without a field of a condition takes the else value, as in PPL
+        self.assertIn('if(and(eq(coalesce(e,1),0),gt(coalesce(v,2),2)),r,"") as s', expr)
+        self.assertIn('fl="e,v,r"', expr)
+        self.assertNotIn("e:*", expr)
+
+    def test_a_rex_of_the_text_after_the_last_delimiter_is_a_split(self):
+        path, _ = ppl.request('''source = T | where isnotnull(p) | rex field=p "[.](?<ext>[A-Za-z0-9]+)$" | where isnotnull(ext) and ext != '' '''
+                              '''| stats count() as c by ext | sort - c, ext | head 10''')
+        expr = unquote_plus(path)
+        self.assertIn('valueAt(rev(split(p,"[.]")),0) as ext', expr)
+        self.assertIn("p:/.*[.][A-Za-z0-9]+/", expr)
+        self.assertIn('over="ext"', expr)
+
+    def test_another_rex_is_refused(self):
+        for query in ('source = T | rex field=p "(?<a>[0-9]+)-x" | where isnotnull(a) | stats count() by a',
+                      'source = T | rex field=p "[.](?<a>[a-z.]+)$" | where isnotnull(a) | stats count() by a',
+                      'source = T | rex field=p "[.](?<a>[a-z]+)$" | stats count() by a'):
+            with self.assertRaises(ppl.PplUntranslatable):
+                ppl.request(query)
+
+    def test_a_date_without_a_time_is_its_midnight(self):
+        expr, _, _ = self._expr("source = T | where d >= '2013-07-01' and d <= '2013-07-31' and s = '2013-07-01' | eval e = s | stats count() as c by e | sort - c | head 3",
+                                dates={"d"})
+        self.assertIn("d:[2013-07-01T00:00:00Z TO *] AND d:[* TO 2013-07-31T00:00:00Z]", expr)
+        self.assertIn('s:\\"2013-07-01\\"', expr)  # not a date field: the value stays as written
 
     def test_conditions_in_the_query_syntax(self):
         expr, _, _ = self._expr("source = T | where x >= 3 and (y = 'p q' or y in ('r','s')) and not z = 'w' and u != '' | sort `@timestamp` | head 3 | fields a")

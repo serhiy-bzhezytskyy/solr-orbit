@@ -350,6 +350,10 @@ def _regex_of_like(pattern):
 class _LuceneConditions(_Conditions):
     """The same conditions as a query of Solr's standard parser, for the ``q`` of a streaming ``search``."""
 
+    def __init__(self, text, date_fields=()):
+        super().__init__(text)
+        self.date_fields = date_fields
+
     def _operand(self):
         kind, value = self._take()
         if kind in ("tick", "id"):
@@ -404,6 +408,8 @@ class _LuceneConditions(_Conditions):
                                               "\\" + v if v.startswith("-") else v for v in values))
 
     def _compare(self, left, op, right, right_kind):
+        if right_kind == "str" and left in self.date_fields and re.fullmatch(r"\d{4}-\d\d-\d\d", right):
+            right += " 00:00:00"  # PPL reads a date as its midnight; Solr refuses a date without a time
         if right == "" and right_kind == "str":
             if op in ("!=", "<>"):
                 return "%s:*" % left  # an empty string is not indexed
@@ -577,6 +583,8 @@ def _parse(query, integer_fields):
                                     "not ported, as the DSL operations that use it are not")
         elif word == "timechart":
             raise PplNeedsStream("the PPL command 'timechart' has no form in Solr's SQL here")
+        elif word == "rex":
+            raise PplNeedsStream("the PPL command 'rex' has no form in Solr's SQL here")
         elif word == "dedup":
             raise PplNeedsStream("the PPL command 'dedup' has no form in Solr's SQL here")
         else:
@@ -680,17 +688,38 @@ def _fl(names):
 
 
 class _Case:
-    """``eval name = case(cond, 'label', ...)``: each condition is ``field <op> number`` joined by ``and``; a document that meets none has no label."""
+    """``eval name = case(cond, value, ... [else value])``: each condition is ``field <op> number`` joined by ``and``; a value is a
+    quoted label or a field. A document that meets no condition and has no ``else`` has no label."""
 
-    def __init__(self, arms):
-        self.arms = arms  # [([(field, op, number), ...], label), ...]
+    def __init__(self, arms, default=None):
+        self.arms = arms  # [([(field, op, number), ...], (is_field, value)), ...]
+        self.default = default
 
     @property
     def fields(self):
+        """The fields a document must have. With an ``else`` there are none: a missing one makes its condition false."""
+        if self.default is not None:
+            return []
         return list(dict.fromkeys(f for conds, _ in self.arms for f, _, _ in conds))
+
+    @property
+    def reads(self):
+        values = [value for _, value in self.arms] + ([self.default] if self.default else [])
+        conditions = [f for conds, _ in self.arms for f, _, _ in conds]
+        return list(dict.fromkeys(conditions + [name for is_field, name in values if is_field]))
 
 
 _CASE_TERM = re.compile(r"(`[^`]+`|[A-Za-z_@][\w.@]*)\s*(>=|<=|>|<|=)\s*(-?\d+(?:\.\d+)?)")
+
+
+def _case_value(text):
+    """(is_field, the label or the field) of what an arm of ``case`` gives, or None."""
+    literal = re.fullmatch(r"'([^']*)'", text.strip())
+    if literal:
+        return False, literal.group(1)
+    if re.fullmatch(_EVAL_FIELD, text.strip()) and text.strip().lower() not in ("true", "false", "null"):
+        return True, normalize_field_name(_plain_name(text.strip()))
+    return None
 
 
 def _parse_case(rest):
@@ -698,28 +727,35 @@ def _parse_case(rest):
     m = re.fullmatch(r"(\w+)\s*=\s*case\((.*)\)", rest.strip(), re.S | re.I)
     if not m:
         return None
-    body, arms, pos = m.group(2), [], 0
-    arm = re.compile(r"\s*(.+?)\s*,\s*'([^']*)'\s*(?:,|$)", re.S)
-    while pos < len(body):
-        a = arm.match(body, pos)
-        if not a:
+    items, default = [part.strip() for part in _split_top(m.group(2), ",")], None
+    last = re.fullmatch(r"(.*?)\s+else\s+('[^']*'|[^\s']+)", items[-1], re.S | re.I)
+    if last:
+        items[-1], default = last.group(1), _case_value(last.group(2))
+        if default is None:
             return None
+    if len(items) % 2:
+        return None
+    arms = []
+    for condition, value in zip(items[::2], items[1::2]):
         terms = []
-        for part in re.split(r"\s+and\s+", a.group(1), flags=re.I):
+        for part in re.split(r"\s+and\s+", condition, flags=re.I):
             term = _CASE_TERM.fullmatch(part.strip())
             if not term:
                 return None
             terms.append((normalize_field_name(_plain_name(term.group(1))), term.group(2), term.group(3)))
-        arms.append((terms, a.group(2)))
-        pos = a.end()
-    return (m.group(1), _Case(arms)) if arms else None
+        given = _case_value(value)
+        if given is None:
+            return None
+        arms.append((terms, given))
+    return (m.group(1), _Case(arms, default)) if arms else None
 
 
 class _Computed:
     """``eval name = a / 1000.0``, ``a + b`` or ``minute(t)``: a value computed per document in a streaming ``select``."""
 
-    def __init__(self, fields, expression, summable):
+    def __init__(self, fields, expression, summable, reads=None):
         self.fields, self.expression, self.summable = fields, expression, summable
+        self.reads = fields if reads is None else reads
 
     @property
     def present(self):
@@ -748,6 +784,10 @@ def _parse_computed(rest):
     if m:
         field = normalize_field_name(_plain_name(m.group(2) or m.group(3)))
         return _plain_name(m.group(1)), _Computed([field], "floor(mod(div(epoch(%s),60000),60))" % field, False)
+    renamed = re.fullmatch(name + _EVAL_FIELD, rest.strip())
+    if renamed and renamed.group(2).lower() not in ("true", "false", "null"):
+        field = normalize_field_name(_plain_name(renamed.group(2)))
+        return _plain_name(renamed.group(1)), _Computed([], field, False, reads=[field])
     m = re.fullmatch(name + r"%s\s*([-+*/])\s*(?:%s|(\d+(?:\.\d+)?))" % (_EVAL_FIELD, _EVAL_FIELD), rest.strip())
     if not m:
         return None
@@ -768,13 +808,23 @@ _EVAL_FUNCTIONS = {">=": "gteq", ">": "gt", "<=": "lteq", "<": "lt", "=": "eq"}
 
 
 def _case_expression(name, case):
-    """Nested ``if`` of a streaming ``select``: the first arm whose conditions hold gives the label (a label is a double-quoted string:
+    """Nested ``if`` of a streaming ``select``: the first arm whose conditions hold gives the value (a label is a double-quoted string:
     a single-quoted one is read as a field name, which no document has)."""
-    out = '"null"'
-    for conds, label in reversed(case.arms):
-        tests = ["%s(%s,%s)" % (_EVAL_FUNCTIONS[op], field, number) for field, op, number in conds]
-        test = tests[0] if len(tests) == 1 else "and(%s)" % ",".join(tests)
-        out = "if(%s,%s,%s)" % (test, _stream_quoted(label), out)
+    def value(given):
+        return given[1] if given[0] else _stream_quoted(given[1])
+
+    def test(field, op, number):
+        if case.default is None:
+            return "%s(%s,%s)" % (_EVAL_FUNCTIONS[op], field, number)
+        # a comparison with a missing value fails the request: it takes a number for which the condition is false
+        step = {"=": 1, ">": 0, ">=": -1, "<": 0, "<=": 1}[op]
+        false = (float(number) if "." in number else int(number)) + step
+        return "%s(coalesce(%s,%s),%s)" % (_EVAL_FUNCTIONS[op], field, false, number)
+
+    out = '"null"' if case.default is None else value(case.default)
+    for conds, given in reversed(case.arms):
+        tests = [test(*cond) for cond in conds]
+        out = "if(%s,%s,%s)" % (tests[0] if len(tests) == 1 else "and(%s)" % ",".join(tests), value(given), out)
     return "%s as %s" % (out, name)
 
 
@@ -1023,6 +1073,29 @@ def _timechart(stage):
     return "stats count() by span(`@timestamp`, %s), %s" % (m.group(1), m.group(2))
 
 
+_REX_SUFFIX = re.compile(r'''rex\s+field\s*=\s*(`[^`]+`|[A-Za-z_@][\w.@]*)\s+"(?:\[([.:;,|#])\]|\\{1,2}([.|]))'''
+                         r'''\(\?<(\w+)>\[([A-Za-z0-9_\-]+)\]\+\)\$"''')
+
+
+def _rex_suffix(stages):
+    """(the stages without it, {name: _Computed}, Lucene conditions) for ``rex`` of the text after the last delimiter,
+    ``"[.](?<ext>[a-z]+)$"``, followed by the ``where`` that drops the documents without a match. Any other ``rex`` stays and is refused."""
+    for at, stage in enumerate(stages[:-1]):
+        m = _REX_SUFFIX.fullmatch(stage.replace('\\"', '"'))
+        if not m:
+            continue
+        field, delimiter, name, chars = normalize_field_name(_plain_name(m.group(1))), m.group(2) or m.group(3), m.group(4), m.group(5)
+        word, _, condition = stages[at + 1].partition(" ")
+        terms = {re.sub(r"\s+", "", term).lower() for term in re.split(r"\s+and\s+", condition.strip(), flags=re.I)}
+        drops = "isnotnull(%s)" % name.lower()
+        if word.lower() != "where" or drops not in terms or terms - {drops, "%s!=''" % name.lower()} or re.match("[%s]" % chars, delimiter):
+            continue
+        split = 'valueAt(rev(split(%s,"[%s]")),0)' % (field, delimiter)
+        return (stages[:at] + stages[at + 2:], {name: _Computed([], split, False, reads=[field])},
+                ["%s:/.*[%s][%s]+/" % (field, delimiter, chars)])
+    return stages, {}, []
+
+
 def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), windowed=False):
     """(streaming expression, collection, jinja, sort keys left out) for *query*, ``JJ_COLLECTION`` standing for the collection, or raise
     PplUntranslatable.
@@ -1038,6 +1111,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
     words = [stage.split(" ", 1)[0].lower() for stage in stages]
     if "dedup" in words:
         return _dedup_stream(stages)
+    stages, extracted, matches = _rex_suffix(stages)
+    words = [stage.split(" ", 1)[0].lower() for stage in stages]
     after, having = [], []
     if "stats" in words:
         at = words.index("stats")
@@ -1045,11 +1120,10 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         having = [stage.partition(" ")[2] for stage, word in zip(stages[at:], words[at:]) if word == "where"]
         stages = [stage for i, (stage, word) in enumerate(zip(stages, words)) if i < at or word not in ("eval", "where")]
     collection, jinja, where_raw, group, aggs, fields, sort, limit, offset, evals = _stream_parts(" | ".join(stages), integer_fields)
-    if offset is not None:
-        raise PplUntranslatable("'head N from M' has no streaming form")
+    evals.update(extracted)
     if not sort and (aggs is None or limit is not None):
         raise PplUntranslatable("a streaming top needs a sort")
-    q = " AND ".join(_LuceneConditions(w).parse() for w in where_raw) or "*:*"
+    q = " AND ".join([_LuceneConditions(w, date_fields).parse() for w in where_raw] + matches) or "*:*"
     spans = {g.name: g for g in group if isinstance(g, _Span)}
     keys = [g.name if isinstance(g, _Span) else normalize_field_name(_plain_name(g)) for g in group]
     case_keys = [k for k in keys if isinstance(evals.get(k), _Case)]
@@ -1061,9 +1135,16 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
     if any(k in evals and k not in case_keys + computed_keys for k in keys):
         raise PplUntranslatable("a grouping by this eval has no streaming form here")
     case_fields = list(dict.fromkeys(f for k in case_keys + computed_keys for f in evals[k].fields))
+    read_fields = list(dict.fromkeys(f for k in case_keys + computed_keys for f in evals[k].reads))
+    # a renamed numeric field is still a number for the sort
+    numeric |= {k for k in computed_keys if evals[k].expression in numeric}
     sort_names = [(normalize_field_name(_plain_name(n)), desc) for n, desc in sort]
     sort_names = [(renamed.get(name, name), desc) for name, desc in sort_names]
     n = limit if limit is not None else 100000
+    if offset is not None:
+        if aggs is None or not group or spans or any(expr.startswith(("PERCENTILE(", "COUNT(DISTINCT ")) for _, expr, _ in aggs):
+            raise PplUntranslatable("'head N from M' has a streaming form only after a count, sum, min, max or avg by group keys")
+        n += offset
     if spans:
         # epoch() fails on a document without the field, so the query keeps the documents that have it
         q = "(%s) AND %s" % (q, " AND ".join("%s:*" % s.field for s in spans.values())) if q != "*:*" else " AND ".join("%s:*" % s.field for s in spans.values())
@@ -1182,11 +1263,14 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
                 label = given.get(metric, metric)
                 columns[metric] = label if re.fullmatch(r"\w+", label) else re.sub(r"\W+", "_", metric).strip("_")
         names = {name: columns.get(metric, metric) for name, metric in names.items()}
+    real = [k for k in keys if k not in spans and k not in case_keys + computed_keys]
+    flagged = [k for k in real if offset is not None and k in numeric and k in [name for name, _ in sort_names]]
     order_parts, left_out = [], []
     for name, desc in sort_names:
         target = names.get(name)
         if target is None and name in keys:
-            if name in numeric and name not in spans:
+            # which rows a page holds depends on the order of the ties, so a page keeps every key of the sort
+            if name in numeric and name not in spans and offset is None:
                 left_out.append(name)
                 continue
             target = name
@@ -1195,6 +1279,10 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         order_parts.append("%s %s" % (target, "desc" if desc else "asc"))
     if sort and not order_parts:
         raise PplUntranslatable("the sort is on numeric group keys only, which a streaming sort cannot take")
+    # a missing numeric key is the string NULL, which a sort cannot compare with a number: a flag before the key keeps them apart. The
+    # key is not rewritten, since an evaluator turns a long into a double and two keys past 2^53 into one
+    order_parts = [part for entry in order_parts for part in
+                   (["%s_set %s" % tuple(entry.split(" ")), entry] if entry.split(" ")[0] in flagged else [entry])]
     order = ",".join(order_parts)
     filters = []
     for condition in having:
@@ -1203,7 +1291,6 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         if metric is None:
             raise PplUntranslatable("only a condition of one aggregate against a number is read after stats")
         filters.append("%s(%s,%s)" % (_EVAL_FUNCTIONS[m.group(2)], metric, m.group(3)))
-    real = [k for k in keys if k not in spans and k not in case_keys + computed_keys]
     constant = []
     if one_group:
         used = metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])]
@@ -1211,19 +1298,20 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
             raise PplUntranslatable("an eval after a stats that reads no field has no streaming form here")
         keys, constant, first = ["all_rows"], ["val(1) as all_rows"], used[0]
     else:
-        first = real[0] if real else next(iter(spans.values())).field if spans else case_fields[0]
+        first = real[0] if real else next(iter(spans.values())).field if spans else (case_fields + read_fields)[0]
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
-        _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])])),
+        _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + read_fields + metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])])),
         _stream_quoted("%s asc" % first))
-    if epochs or spans or used_evals or case_keys or computed_keys or present or constant:
+    if epochs or spans or used_evals or case_keys or computed_keys or present or constant or flagged:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
+                                                         + ["if(isNull(%s),0,1) as %s_set" % (k, k) for k in flagged]
                                                          + ["epoch(%s) as %s" % (f, a) for f, a in epochs.items()]
                                                          + [_eval_expression(n, v) for n, v in used_evals.items()]
                                                          + [_eval_expression(k, evals[k]) for k in case_keys + computed_keys]
                                                          + list(dict.fromkeys(present)) + constant
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
-    rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys)), ", ".join(dict.fromkeys(metrics)))
+    rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys + ["%s_set" % k for k in flagged])), ", ".join(dict.fromkeys(metrics)))
     if averages:
         rolled = "select(%s, %s)" % (rolled, ", ".join(keys + ["%s as %s" % pair for pair in columns.items()] + list(averages.values())))
     for condition in filters:
@@ -1319,6 +1407,10 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=(), windo
         if "per(" in expr:
             note += (" A percentile is Solr's t-digest estimate: on a group of a few hundred values at p99 it can lie far from OpenSearch's, "
                      "which returned the exact nearest-rank value there (0.262 against Solr's 1.36 on a group of 182).")
+        page = re.search(r"\|\s*head\s+(\d+)\s+from\s+(\d+)", query)
+        if page:
+            note += (" A stream has no skip: the request returns the first %d rows, and the page the query asks for is the last %s."
+                     % (int(page.group(1)) + int(page.group(2)), page.group(1)))
         if left_out:
             note += " The sort leaves out the numeric group keys %s, which Solr's sort cannot compare with NULL; equal counts come in Solr's order." % ", ".join(left_out)
         return path, note
