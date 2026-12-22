@@ -881,18 +881,30 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
         if len(top_level) != 1 or body.get("size") or body.get("sort"):
             raise UntranslatableError("top_hits or top_metrics next to another aggregation, or to hits or a sort of the request, "
                                       "is not translated")
-        _kind, _size, sort_field, order, values = _top_hit_spec(top_level[0], aggs[top_level[0]])
+        _hits = aggs[top_level[0]]
         aggs = {name: d for name, d in aggs.items() if name != top_level[0]}
-        result["limit"] = _size
-        result["sort"] = "%s %s" % (sort_field, order)
-        if "fields" in result:
-            raise UntranslatableError("_source next to a top_hits or top_metrics that is not inside a bucket is not translated")
-        result["fields"] = ",".join(["id", sort_field] + values)
-        _TRANSLATION_NOTES.add(
-            "a top_hits or top_metrics that is not inside a bucket is written as the request's first documents by the sort field "
-            "(limit = size, sort, fields; the metrics are the returned fields): of the documents that share the sort value one is "
-            "returned, the one with the lowest internal id in each engine, so which one depends on how each was loaded and the two "
-            "need not agree; compare the sort value, not the document")
+        if set(_hits) == {"top_hits"} and isinstance(_hits["top_hits"], dict) and "sort" not in _hits["top_hits"] \
+                and set(_hits["top_hits"]) <= {"size"}:
+            # no sort: the first documents by score, which is what a search returns for its own hits
+            _size = _hits["top_hits"].get("size", 3)
+            if isinstance(_size, bool) or not isinstance(_size, int) or _size < 1:
+                raise UntranslatableError("top_hits aggregation '%s' has a size that is not translated" % top_level[0])
+            result["limit"] = _size
+            _TRANSLATION_NOTES.add(
+                "a top_hits without a sort that is not inside a bucket is written as the request's first documents by score (limit = size): "
+                "documents with the same score come in each engine's own order, so compare the scores, not the documents")
+        else:
+            _kind, _size, sort_field, order, values = _top_hit_spec(top_level[0], _hits)
+            result["limit"] = _size
+            result["sort"] = "%s %s" % (sort_field, order)
+            if "fields" in result:
+                raise UntranslatableError("_source next to a top_hits or top_metrics that is not inside a bucket is not translated")
+            result["fields"] = ",".join(["id", sort_field] + values)
+            _TRANSLATION_NOTES.add(
+                "a top_hits or top_metrics that is not inside a bucket is written as the request's first documents by the sort field "
+                "(limit = size, sort, fields; the metrics are the returned fields): of the documents that share the sort value one is "
+                "returned, the one with the lowest internal id in each engine, so which one depends on how each was loaded and the two "
+                "need not agree; compare the sort value, not the document")
     if aggs and isinstance(aggs, dict):
         zones = _date_histogram_zones(aggs)
         if len(zones) > 1:

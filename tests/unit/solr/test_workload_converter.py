@@ -5676,6 +5676,36 @@ class TestTopHitsOfTheWholeRequest(unittest.TestCase):
             _translate_to_solr_json_dsl(dict(self.BODY, aggs=dict(self.BODY["aggs"], m={"max": {"field": "TMAX"}}, **{"x": {"top_hits": {"size": 1, "sort": {"date": "asc"}}}})))
 
 
+class TestTopHitsWithoutASortOfTheWholeRequest(unittest.TestCase):
+    """A top_hits with no sort that is not inside a bucket is the first documents of the request by score: a limit and nothing else."""
+
+    def _translate(self, top_hits, **extra):
+        from solrorbit.conversion.query import translate_to_solr_json_dsl
+        body = {"query": {"match": {"request": "french images"}}, "aggs": {"top_docs": {"top_hits": top_hits}}}
+        body.update(extra)
+        return translate_to_solr_json_dsl(body)
+
+    def test_it_is_a_limit_without_a_sort_or_a_facet(self):
+        result = self._translate({"size": 3})
+        self.assertEqual(3, result["limit"])
+        self.assertNotIn("sort", result)
+        self.assertNotIn("facet", result)
+        self.assertNotIn("fields", result)
+
+    def test_a_size_that_is_not_a_positive_integer_is_refused(self):
+        for size in (0, -1, "3", True):
+            with self.assertRaises(Exception, msg=repr(size)):
+                self._translate({"size": size})
+
+    def test_another_setting_is_still_refused(self):
+        with self.assertRaises(Exception):
+            self._translate({"size": 3, "highlight": {}})
+
+    def test_hits_of_the_request_beside_it_are_refused(self):
+        with self.assertRaises(Exception):
+            self._translate({"size": 3}, size=10)
+
+
 class TestTopMetricsOfTheWholeRequest(unittest.TestCase):
     def test_a_top_metrics_outside_any_bucket_is_the_first_documents_by_its_sort(self):
         from solrorbit.conversion.query import translate_to_solr_json_dsl
