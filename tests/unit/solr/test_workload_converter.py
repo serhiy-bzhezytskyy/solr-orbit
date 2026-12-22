@@ -3297,6 +3297,18 @@ class TestWorkloadsTasks(unittest.TestCase):
         self.assertNotIn("after-force-merge", out)
         self.assertIn('"name": "keep"', out)
 
+    def test_a_whole_conversion_gives_the_optimize_the_longer_timeout(self):
+        src, dst = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with open(os.path.join(src, "workload.json"), "w") as f:
+            json.dump({"indices": [{"name": "c"}], "operations": [], "challenges": []}, f)
+        os.makedirs(os.path.join(src, "test_procedures"))
+        with open(os.path.join(src, "test_procedures", "default.json"), "w") as f:
+            f.write('{"name": "default", "schedule": [\n'
+                    '  {"operation": {"operation-type": "force-merge", "request-timeout": {{ request_timeout | default(60) }}}}\n]}')
+        convert_opensearch_workload(src, dst)
+        with open(os.path.join(dst, "test_procedures", "default.json")) as f:
+            self.assertIn("{{ optimize_timeout | default(request_timeout | default(600)) | tojson }}", f.read())
+
     def test_a_procedure_with_none_of_them_is_untouched(self):
         text = '[{"name": "p", "schedule": [{"name": "keep", "operation": {"operation-type": "search"}}]}]'
         converted, issues = self._convert(text)
@@ -3857,6 +3869,62 @@ class TestReasonsForWhatIsLeftOut(unittest.TestCase):
         self.assertIn("timeAllowed", wc._excluded_operations["set-timeout"])
 
 
+
+
+class TestVariantsAndOptimizeTimeout(unittest.TestCase):
+    def setUp(self):
+        from solrorbit.conversion import workload_converter as wc
+        self.wc = wc
+        self.out = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.out)
+
+    def tearDown(self):
+        self.wc._setup["collection"] = None
+        self.wc._expressions.clear()
+        self.wc._declared_collections.clear()
+
+    def _write(self, path, text):
+        full = os.path.join(self.out, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def _read(self, path):
+        with open(os.path.join(self.out, path), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_variants_of_the_config_set_register_the_expression_functions(self):
+        for name in ("w", "w_sorted", "w_fast", "w_fast_2", "w_other"):
+            self._write(f"configsets/{name}/solrconfig.xml", "<config>\n</config>\n")
+            self._write(f"configsets/{name}/schema.xml", "<schema>\n  <!-- Unique Key -->\n</schema>\n")
+        self.wc._setup["collection"] = "w"
+        self.wc._expressions["custom_func_x"] = ("abs($1)", ["a"])
+        self.wc._add_expressions_to_configset(self.out)
+        for name in ("w", "w_sorted", "w_fast", "w_fast_2"):
+            self.assertIn('name="custom_func_x"', self._read(f"configsets/{name}/solrconfig.xml"), name)
+        # a config set of another collection that only starts alike is not a variant
+        self.assertNotIn("custom_func_x", self._read("configsets/w_other/solrconfig.xml"))
+
+    def test_the_source_of_a_streaming_expression_takes_the_collection_name(self):
+        self._write("test_procedures/default.json", '{"expression": "update(t,select(search(w,q=\\"*:*\\"),search(w2,q=1)))"}')
+        self.wc._declared_collections.append("w")
+        self.wc._parameterise_collection_name(self.out)
+        text = self._read("test_procedures/default.json")
+        self.assertIn("search({{ collection_name | default('w') }},q=", text)
+        self.assertIn("search(w2,", text)
+
+    def test_an_optimize_with_the_default_of_60_seconds_gets_600_and_a_longer_one_stays(self):
+        self._write("common_operations/optimize.json", self.wc._OPTIMIZE_PART)
+        self._write("operations/default.json",
+                    '{"operation-type": "optimize", "request-timeout": 7200}\n'
+                    '{"operation-type": "search", "request-timeout": {{ request_timeout | default(60) | tojson }}}\n')
+        self.wc._lengthen_optimize_timeout(self.out)
+        self.assertIn("{{ optimize_timeout | default(request_timeout | default(600)) | tojson }}",
+                      self._read("common_operations/optimize.json"))
+        operations = self._read("operations/default.json")
+        self.assertIn('"request-timeout": 7200', operations)
+        # the timeout of another operation is not the optimize's
+        self.assertIn('"operation-type": "search", "request-timeout": {{ request_timeout | default(60) | tojson }}', operations)
 
 
 class TestFastIndexSettings(unittest.TestCase):

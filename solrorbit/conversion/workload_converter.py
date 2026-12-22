@@ -849,10 +849,21 @@ def _expression_query(op_name: str, query):
 
 
 def _add_expressions_to_configset(output_dir: str):
-    """Register the collected expressions in the collection's solrconfig.xml, with the lat/lon fields they read."""
+    """Register the collected expressions in the collection's solrconfig.xml, with the lat/lon fields they read.
+
+    The variants of the config set (``<name>_sorted``, ``<name>_fast``) get them too: a collection loaded by the procedure that takes one
+    is searched by the same operations, and its documents need the same derived fields."""
     if not _expressions or not _setup["collection"]:
         return
-    conf = os.path.join(output_dir, "configsets", _setup["collection"])
+    configsets = os.path.join(output_dir, "configsets")
+    variant = re.compile(re.escape(_setup["collection"]) + r"(_sorted|_fast(_\d+)?)?")
+    for name in sorted(os.listdir(configsets)) if os.path.isdir(configsets) else []:
+        if variant.fullmatch(name):
+            _add_expressions_to(os.path.join(configsets, name))
+
+
+def _add_expressions_to(conf: str):
+    """``_add_expressions_to_configset`` for one config set."""
     solrconfig, schema = os.path.join(conf, "solrconfig.xml"), os.path.join(conf, "schema.xml")
     if not (os.path.isfile(solrconfig) and os.path.isfile(schema)):
         return
@@ -1151,6 +1162,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
 
     _rename_setup_parts(output_dir, issues)
     _take_geoip_configsets(output_dir)
+    _lengthen_optimize_timeout(output_dir)
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped, issues)
@@ -2393,6 +2405,7 @@ def _parameterise_collection_name(output_dir: str) -> list:
     pinned = re.compile(r'(\{%%-?\s*with\b[^%%]*?)\bcollection_name\s*=\s*"%s"' % quoted)
     model_path = re.compile(r'/solr/%s/schema/text-to-vector-model-store' % quoted)
     reload_name = re.compile(r'action=RELOAD&name=%s&wt=json' % quoted)
+    stream_source = re.compile(r'\bsearch\(%s,' % quoted)
     changed = False
     for root, dirs, files in os.walk(output_dir):
         dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
@@ -2410,6 +2423,7 @@ def _parameterise_collection_name(output_dir: str) -> list:
             # the upload of the embedding model goes to the collection's own model store, and the reload that follows names the collection
             new_text = model_path.sub(lambda m: "/solr/{{ collection_name | default('%s') }}/schema/text-to-vector-model-store" % name, new_text)
             new_text = reload_name.sub(lambda m: "action=RELOAD&name={{ collection_name | default('%s') }}&wt=json" % name, new_text)
+            new_text = stream_source.sub(lambda m: "search({{ collection_name | default('%s') }}," % name, new_text)
             if entry == "workload.json" and root == output_dir:
                 new_text = _in_collections_block(new_text, re.compile(r'("name"\s*:\s*)"%s"' % quoted),
                                                  lambda m: m.group(1) + '"{{ collection_name | default(\'%s\') }}"' % name)
@@ -2952,6 +2966,30 @@ _CHECK_CLUSTER_HEALTH_TASK = ('{"name": "check-cluster-health", "operation": {"o
                               '"path": "/solr/admin/collections?action=CLUSTERSTATUS&wt=json"}}')
 # the request timeout the shared force-merge part gives, for a force-merge that upstream names by its type and gives none
 _RAW_REQUEST_TIMEOUT = "{{ request_timeout | default(60) | tojson }}"
+
+
+_OPTIMIZE_DEFAULT_TIMEOUT = re.compile(
+    r'("operation-type"\s*:\s*"optimize"(?:(?!"operation-type"|"request-timeout").){0,200}?"request-timeout"\s*:\s*)\{\{\s*request_timeout \| default\(60\)(?: \| tojson)?\s*\}\}', re.DOTALL)
+_OPTIMIZE_TIMEOUT = "{{ optimize_timeout | default(request_timeout | default(600)) | tojson }}"
+
+
+def _lengthen_optimize_timeout(output_dir: str):
+    """Give an optimize that upstream allows 60 seconds the time a merge of a large index needs.
+
+    The answer of an optimize comes when the merge is done: 20 million documents merged to one segment took 216 seconds. A run that sets
+    ``request_timeout`` still decides, ``optimize_timeout`` sets the optimize alone, and a longer default of upstream is left as it is."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d not in {"__pycache__", "configsets"}]
+        for entry in files:
+            if not entry.endswith(".json"):
+                continue
+            path = os.path.join(root, entry)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            new_text = _OPTIMIZE_DEFAULT_TIMEOUT.sub(lambda m: m.group(1) + _OPTIMIZE_TIMEOUT, text)
+            if new_text != text:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(new_text)
 
 
 def _optimize_operation(collection, timeout):
