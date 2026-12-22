@@ -113,7 +113,7 @@ class TestPplToSql(unittest.TestCase):
         path, _ = ppl.request("source = T | eval e = if(code > 499, 1, 0) | stats count() as total, sum(e) as errors "
                               "| eval pct = round(errors * 100.0 / total, 4)")
         expr = unquote_plus(path)
-        self.assertIn('1 as all_rows), over="all_rows", count(*), sum(e)', expr)
+        self.assertIn('val(1) as all_rows), over="all_rows", count(*), sum(e)', expr)
         self.assertIn("count(*) as total, sum(e) as errors", expr)
         self.assertIn('precision(if(eq(count(*),0),"null",div(mult(sum(e),100.0),if(eq(count(*),0),1,count(*)))),4) as pct', expr)
 
@@ -137,6 +137,39 @@ class TestPplToSql(unittest.TestCase):
         path, _ = ppl.request("source = T | where x != -1 and y in (-2, 3) | stats percentile(z, 50) as p by k")
         self.assertIn("(x:* -x:\\-1)", unquote_plus(path))
         self.assertIn("y:(\\-2 OR 3)", unquote_plus(path))
+
+    def test_a_condition_after_stats_filters_the_groups(self):
+        path, _ = ppl.request("source = T | stats count() as c by a | where c > 10 | sort - c | head 5")
+        expr = unquote_plus(path)
+        self.assertIn("/stream?", path)
+        self.assertNotIn("c:{10", expr)
+        self.assertIn('having(hashRollup(', expr)
+        self.assertIn('gt(count(*),10)), by="count(*) desc")', expr)
+
+    def test_the_average_length_of_a_string_with_a_condition_on_the_count(self):
+        path, _ = ppl.request("source = T | where u != '' | stats avg(length(u)) as l, count() as c by k | where c > 100 "
+                              "| sort - l | head 25", {"k"}, {"k"})
+        expr = unquote_plus(path)
+        self.assertIn('if(isNull(u),0,sub(length(split(coalesce(u,"-"),"")),1)) as u_length', expr)
+        self.assertIn("gt(c,100)", expr)
+        self.assertIn('by="l desc"', expr)
+
+    def test_several_assignments_in_one_eval_make_group_keys(self):
+        path, _ = ppl.request("source = T | eval `ip - 1` = ip - 1, `ip - 2` = ip - 2 | stats count() as c by ip, `ip - 1`, `ip - 2` "
+                              "| sort - c | head 10", {"ip"}, {"ip"})
+        expr = unquote_plus(path)
+        self.assertIn("as ip_1, if(isNull(ip),0,sub(coalesce(ip,0),2)) as ip_2", expr)
+        self.assertIn('over="ip,ip_1,ip_2"', expr)
+
+    def test_a_constant_and_the_minute_of_a_date_are_group_keys(self):
+        path, _ = ppl.request("source = T | eval k = 1 | stats count() as c by k, URL | sort - c | head 10")
+        self.assertIn('val(1) as k), over="k,URL"', unquote_plus(path))
+        path, _ = ppl.request("source = T | eval m = extract(minute from t) | stats count() as c by u, m | sort - c | head 10")
+        self.assertIn("floor(mod(div(epoch(t),60000),60)) as m", unquote_plus(path))
+
+    def test_sums_without_names_are_named_after_the_field_and_the_number(self):
+        path, _ = ppl.request("source = T | stats sum(w), sum(w+1)")
+        self.assertIn("sum(w) as s0, add(sum(w),mult(1,count(*))) as s1", unquote_plus(path))
 
     def test_a_like_without_letters_is_a_sql_like(self):
         self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE Code LIKE '%12_4%' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
