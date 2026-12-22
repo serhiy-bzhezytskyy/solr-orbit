@@ -321,9 +321,10 @@ def _translate_query_node(node: dict, fq_list: list = None) -> str:
                 if "match_phrase" in node and not (isinstance(v, str) and v.startswith('"')):
                     return f'{field}:"{_escape_solr_phrase(v)}"'
                 # a text of several words is the OR of its terms on the field, so the field takes them all: `text:a b` would give it `a`
-                # alone and leave `b` to the default field, which a request may not have
+                # alone and leave `b` to the default field, which a request may not have. The OR is written out: `field:(a b)` takes the
+                # request's default operator, which is AND in Solr 10 (57,637,748 hits of `french images` in OpenSearch, 58,416 in Solr)
                 if "match" in node and isinstance(v, str) and len(v.split()) > 1:
-                    return "%s:(%s)" % (field, " ".join(_escape_solr_value(term) for term in v.split()))
+                    return "%s:(%s)" % (field, " OR ".join(_escape_solr_value(term) for term in v.split()))
                 return f"{field}:{_escape_solr_value(v)}"
         # If sub is not a dict or has no valid fields, fall back
         logger.warning(
