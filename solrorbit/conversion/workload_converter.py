@@ -51,6 +51,7 @@ from .detector import is_opensearch_workload
 from .field import normalize_field_name
 from . import ppl
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
+from .ingest import UnsupportedPipeline, handler_name, pipeline_chain
 from .query import (GEO_POINT_LATLON_SUFFIX, TEXT_TO_VECTOR_MODEL, set_bound_defaults, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes,
                     translate_date_math, translate_to_solr_json_dsl)
@@ -415,9 +416,6 @@ _EXCLUDED_PROCEDURES = {
         "it benchmarks searchable snapshots, which mount a snapshot as a remote index; Solr has no counterpart",
     ("http_logs", "grpc-append-no-conflicts-index-only"):
         "it indexes over OpenSearch's gRPC transport (the proto-bulk operation); Solr has no gRPC indexing endpoint",
-    ("http_logs", "append-index-only-with-ingest-pipeline"):
-        "it indexes through an OpenSearch ingest pipeline (grok, set, remove processors) created by an operation of its own; "
-        "solr-orbit has no operation that creates a Solr update processor chain, which lives in the configset",
     ("http_logs", "append-no-conflicts-index-reindex-only"):
         "its one measured task is the reindex of all seven indexes into one; Solr's REINDEXCOLLECTION takes one source and creates its "
         "own target, so with the task left out the procedure would only index, under a name that promises a reindex",
@@ -460,6 +458,9 @@ _source_name = [""]
 _DEFAULT_PROCEDURES = {"neural_search": "semantic-search"}
 # The bodies of the search pipelines the workload creates, by id: a hybrid query's request names one
 _search_pipeline_bodies = {}
+# The ingest pipelines of the workload that have an update chain (id -> body), and the reason of each that has none (id -> reason)
+_ingest_chains = {}
+_ingest_refused = {}
 # whether a file of the workload holds a hybrid query, which the handler of the config set answers
 _hybrid_workload = [False]
 
@@ -1018,6 +1019,8 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     _sql_operations.clear()
     _excluded_operations.clear()
     _search_pipeline_bodies.clear()
+    _ingest_chains.clear()
+    _ingest_refused.clear()
     _hybrid_workload[0] = _has_hybrid_query(source_dir)
     set_search_pipelines({})
     _transforms.clear()
@@ -1059,6 +1062,7 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     # --- Analyse the workload (renders Jinja2 to get the full structure) ---
     rendered_workload = _load_workload_json(workload_path)
 
+    _collect_ingest_pipelines(rendered_workload)
     _epoch_date_fields.update(_collect_epoch_date_fields(rendered_workload, source_dir, issues))
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
     _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
@@ -1439,6 +1443,25 @@ def _collect_geo_point_fields(rendered_workload: dict, source_dir: str) -> set:
         except Exception:
             continue  # reported by _generate_configsets_from_indices
     return found
+
+
+def _collect_ingest_pipelines(rendered_workload: dict):
+    """Sort the ingest pipelines the workload creates into the ones that have an update chain and the ones that have none, with the reason."""
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("operation-type") == "put-pipeline" and node.get("id") and isinstance(node.get("body"), dict):
+                try:
+                    pipeline_chain(node["id"], node["body"], {})
+                    _ingest_chains[node["id"]] = node["body"]
+                except UnsupportedPipeline as exc:
+                    if exc.specific:
+                        _ingest_refused[node["id"]] = str(exc)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(rendered_workload)
 
 
 def _embedding_fields(rendered_workload: dict, index_body: dict) -> list:
@@ -2040,6 +2063,10 @@ def _generate_configset(collection_name: str, properties: dict, output_dir: str,
         _collections_with_objects.add(collection_name)
     solrconfig_xml = _minimal_solrconfig(flatten_documents=has_objects, embeddings=embeddings,
                                          combiner=_hybrid_workload[0])
+    if _ingest_chains:
+        types = {name: definition.get("type") for name, definition in field_defs.items()}
+        solrconfig_xml = solrconfig_xml.replace(
+            "</config>", "".join(pipeline_chain(pid, body, types, field_defs) for pid, body in _ingest_chains.items()) + "</config>")
     with open(os.path.join(configset_dir, "solrconfig.xml"), "w", encoding="utf-8") as f:
         f.write(solrconfig_xml)
 
@@ -3846,7 +3873,6 @@ _JINJA_IF_TAG = re.compile(r"\{%-?\s*(?P<tag>if|elif|else|endif)\b(?P<cond>[^%]*
 _LEFT_OUT_PARAMETERS = {
     "use_snapshot": None,  # the reason is _SNAPSHOT_REASON
     "generated_corpus": "the corpus it names is generated by a script the workload does not ship",
-    "ingest_pipeline": "it selects an ingest pipeline, and the ingest pipelines are left out",
 }
 
 
@@ -3889,7 +3915,7 @@ def _without_branches_of(text: str, parameters):
         if close is None:
             return text, cut
         branches.append(close)
-        kept, resolved = "", True
+        kept, resolved, promoted = "", True, None
         for i, tag in enumerate(branches[:-1]):
             body = text[tag.end():branches[i + 1].start()]
             if tag.group("tag") == "else":
@@ -3898,10 +3924,19 @@ def _without_branches_of(text: str, parameters):
             value = _dead_condition(tag.group("cond"), parameters)
             if value is None:
                 resolved = False
+                if i > 0 and all(_dead_condition(t.group("cond"), parameters) is False for t in branches[:i]):
+                    # the branches before this one are dead and it tests something else: it becomes the first branch of the block
+                    promoted = tag
                 break
             if value is True:
                 kept = body
                 break
+        if promoted is not None:
+            new_tag = promoted.group(0).replace("elif", "if", 1)
+            cut.extend(name for name in parameters if re.search(rf"\b{re.escape(name)}\b", text[opening.start():promoted.start()]))
+            text = text[:opening.start()] + new_tag + text[promoted.end():]
+            position = opening.start() + len(new_tag)
+            continue
         if not resolved:
             position = opening.end()
             continue
@@ -4065,11 +4100,19 @@ _PIPELINE_REASON = ("its tasks pass a search pipeline and the operations that cr
 _INLINE_TASK = re.compile(r'\{\s*"operation"\s*:\s*\{\s*"operation-type"\s*:\s*"([^"]+)"')
 
 
+def _default_name(template: str) -> str:
+    """The name a template of an operation stands for when its parameters have their defaults."""
+    return re.sub(r"\{\{[^}]*?default\(\s*'([^']*)'\s*\)\s*\}\}", r"\1", template)
+
+
 def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, skipped: list = None, source_name: str = None):
     """Take the schedule tasks that run a skipped operation, and the procedures that exist only for one, out of the
     test procedures. Textual, like the renaming: a procedure Jinja2 cannot parse is copied as text."""
     names = sorted(_excluded_operations, key=len, reverse=True)
     task = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in names)) if names else None
+    # a task whose operation name is a template ("create-http-log-{{ingest_pipeline | default('baseline')}}-pipeline") is the operation its
+    # default value names
+    templated = re.compile(r'"operation"\s*:\s*"([^"{}]*\{\{[^"]*\}\}[^"]*)"')
     # a task that names an operation type no operation defines ("operation": "deploy-ml-model") runs that type as it is
     bare_types = sorted(_unsupported_ops() | _NO_RUNNER_OPS, key=len, reverse=True)
     bare = re.compile(r'"operation"\s*:\s*"(%s)"' % "|".join(re.escape(n) for n in bare_types))
@@ -4101,6 +4144,9 @@ def _remove_excluded_tasks(output_dir: str, workload_name: str, issues: list, sk
                     dropped_refs.extend((root, ref) for ref in _collected_parts(text[start:end]))
                 elif task and (hit := task.search(head)):
                     cuts[(start, end)] = f"task of '{hit.group(1)}' in {entry}"
+                elif (tpl := templated.match(text[start:end].lstrip("{ \n\t"))) and '"schedule"' not in text[start:end] and \
+                        _default_name(tpl.group(1)) in _excluded_operations:
+                    cuts[(start, end)] = f"task of '{_default_name(tpl.group(1))}' in {entry}"
                 elif (named := bare.match(text[start:end]) or bare.match(text[start:end].lstrip("{ \n\t"))) and not text[start:end].count('"schedule"'):
                     # a task that names an operation type no operation of the workload defines
                     kind = named.group(1)
@@ -4554,7 +4600,11 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         _register_transform(op)
         return _convert_transform_operation(op, issues, skipped)
 
-    # a bulk through an ingest pipeline: Solr has no pipeline of that name to apply, so it would index plainly under that name
+    # a bulk through an ingest pipeline is indexed by the handler of the chain that carries the pipeline; one with no chain would index plainly
+    if op_type == "bulk" and op.get("pipeline") in _ingest_chains:
+        op["update-handler"] = handler_name(op.pop("pipeline"))
+    elif op_type == "bulk" and op.get("pipeline") in _ingest_refused:
+        return _exclude(op, f"it indexes through the ingest pipeline '{op['pipeline']}': {_ingest_refused[op['pipeline']]}", skipped)
     if op_type == "bulk" and op.get("pipeline"):
         return _exclude(op, f"it indexes through the ingest pipeline '{op['pipeline']}', which Solr has no counterpart of", skipped)
 

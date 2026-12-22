@@ -3757,10 +3757,13 @@ class TestSnapshotBranch(unittest.TestCase):
         from solrorbit.conversion.workload_converter import _without_snapshot_branch
         self.assertEqual(("index", 1), _without_snapshot_branch("{% if not use_snapshot %}index{% else %}restore{% endif %}"))
 
-    def test_a_block_with_an_elif_is_left_as_it_is(self):
+    def test_a_block_with_an_elif_keeps_the_elif_as_its_first_branch(self):
         from solrorbit.conversion.workload_converter import _without_snapshot_branch
         text = "{% if use_snapshot %}a{% elif z %}b{% else %}c{% endif %}"
-        self.assertEqual((text, 0), _without_snapshot_branch(text))
+        self.assertEqual(("{% if z %}b{% else %}c{% endif %}", 1), _without_snapshot_branch(text))
+        # a block whose first branch is not dead, with a dead one after it, is left as it is
+        other = "{% if z %}a{% elif use_snapshot %}b{% endif %}"
+        self.assertEqual((other, 0), _without_snapshot_branch(other))
 
     def test_a_procedure_is_left_out_by_the_workloads_collection_not_by_the_name_of_its_folder(self):
         for folder in ("geonames", "geo-copy"):
@@ -5050,9 +5053,10 @@ class TestBareStepsOverSeveralCollections(unittest.TestCase):
 
 
 class TestHttpLogsProceduresWithoutASolrCounterpart(unittest.TestCase):
-    """http_logs' gRPC and ingest-pipeline procedures exist for something Solr has no counterpart of: they are left out."""
+    """http_logs' gRPC and reindex procedures exist for something Solr has no counterpart of: they are left out. The ingest-pipeline procedure is kept:
+    its pipelines are update chains of the config set."""
 
-    def test_the_three_procedures_are_removed_and_the_others_kept(self):
+    def test_the_two_procedures_are_removed_and_the_others_kept(self):
         out = tempfile.mkdtemp()
         os.makedirs(os.path.join(out, "test_procedures"))
         path = os.path.join(out, "test_procedures", "default.json")
@@ -5064,8 +5068,8 @@ class TestHttpLogsProceduresWithoutASolrCounterpart(unittest.TestCase):
         convert_module._remove_excluded_tasks(out, "http_logs", issues)
         with open(path) as f:
             kept = [p["name"] for p in json.loads(f.read())]
-        self.assertEqual(["append-no-conflicts", "update"], kept)
-        self.assertEqual(3, sum(1 for i in issues if i.startswith("removed procedure")), issues)
+        self.assertEqual(["append-no-conflicts", "append-index-only-with-ingest-pipeline", "update"], kept)
+        self.assertEqual(2, sum(1 for i in issues if i.startswith("removed procedure")), issues)
 
 
 class TestCollectionOnlyAReindexFilled(unittest.TestCase):
@@ -5134,16 +5138,17 @@ class TestParametersOfLeftOutFeatures(unittest.TestCase):
     def test_the_branches_are_dropped_and_the_plain_one_kept_with_the_condition_inside_it(self):
         text, result = self._convert("http_logs")
         self.assertNotIn("generated_corpus", text)
-        self.assertNotIn("ingest_pipeline", text)
-        self.assertNotIn("unparsed", text)
+        self.assertIn("ingest_pipeline", text)  # the unparsed corpus is the one the grok chain reads, so its branch stays
+        self.assertIn('"name": "unparsed"', text)
         self.assertIn('"name": "plain"', text)
+        self.assertTrue(text.index("{%- if ingest_pipeline") < text.index('"name": "unparsed"'), text)
         self.assertIn("{% if use_zstd %}", text)  # a condition of the kept branch is not ours to remove
         self.assertTrue(any("generated_corpus" in i for i in result["issues"]), result["issues"])
 
-    def test_a_branch_that_tests_anything_else_is_left_as_it_is(self):
+    def test_a_branch_that_tests_anything_else_is_kept_and_the_dead_ones_before_it_cut(self):
         text, cut = convert_module._without_branches_of(
             "{% if generated_corpus is defined %}a{% elif other %}b{% else %}c{% endif %}", ("generated_corpus",))
-        self.assertEqual(([], "{% if generated_corpus is defined %}a{% elif other %}b{% else %}c{% endif %}"), (cut, text))
+        self.assertEqual((["generated_corpus"], "{% if other %}b{% else %}c{% endif %}"), (cut, text))
 
 
 class TestBulkThroughAPipeline(unittest.TestCase):
