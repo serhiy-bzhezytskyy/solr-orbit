@@ -4888,12 +4888,25 @@ def _copy_python_with_licence(src_path: str, dst_path: str) -> bool:
 
 
 def _is_index_body(path: str) -> bool:
-    """True for a JSON file that is an OpenSearch index body: an object with a top-level ``settings`` or ``mappings``."""
+    """True for a JSON file that is an OpenSearch index body: an object with a top-level ``settings`` or ``mappings``.
+
+    An index body is often a Jinja template (``{%- if number_of_shards is defined %}`` around its settings), which is not JSON until it
+    is rendered, so a file that does not parse is rendered with the workload's parameters and read again."""
     try:
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+            text = f.read()
+    except OSError:
         return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        if "{%" not in text and "{{" not in text:
+            return False
+        try:
+            from solrorbit.workload.loader import render_template_from_file
+            data = json.loads(render_template_from_file(path, template_vars=dict(_template_vars)))
+        except Exception:  # a template that needs more than the parameters give is not read as an index body
+            return False
     return isinstance(data, dict) and any(key in data for key in ("settings", "mappings"))
 
 

@@ -7289,3 +7289,35 @@ class TestTemplatedFileSeesTheOpenSearchVersion(unittest.TestCase):
 
     def test_a_version_given_as_a_workload_parameter_wins(self):
         self.assertEqual({"interval": "interval"}, self._load({"distribution_version": "1.3.0"}))
+
+
+class TestTemplatedIndexBodyIsNotCopied(unittest.TestCase):
+    """An OpenSearch index body written as a Jinja template is still an index body: Solr reads the config set, not this file."""
+
+    TEMPLATED_BODY = ('{%- if number_of_shards is defined %}\n'
+                      '{"settings": {"index": {"number_of_shards": {{ number_of_shards }}}}, "mappings": {"properties": {}}}\n'
+                      '{%- else %}\n'
+                      '{"settings": {"index": {"number_of_shards": 1}}, "mappings": {"properties": {}}}\n'
+                      '{%- endif %}\n')
+    TEMPLATED_OTHER = '{%- if x is defined %}{"size": {{ x }}}{%- else %}{"size": 1}{%- endif %}\n'
+
+    def _copy(self, files):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(src, "indices"))
+            for name, text in files.items():
+                with open(os.path.join(src, name), "w") as f:
+                    f.write(text)
+            convert_module._copy_auxiliary_files(src, out)
+            return {os.path.relpath(os.path.join(r, n), out) for r, _, ns in os.walk(out) for n in ns}
+
+    def test_a_templated_index_body_is_not_copied(self):
+        copied = self._copy({"indices/faiss.json": self.TEMPLATED_BODY})
+        self.assertNotIn(os.path.join("indices", "faiss.json"), copied)
+
+    def test_a_templated_file_that_is_not_an_index_body_is_copied(self):
+        copied = self._copy({"indices/other.json": self.TEMPLATED_OTHER})
+        self.assertIn(os.path.join("indices", "other.json"), copied)
+
+    def test_a_template_that_cannot_render_is_copied(self):
+        copied = self._copy({"indices/broken.json": "{% if %}{"})
+        self.assertIn(os.path.join("indices", "broken.json"), copied)
