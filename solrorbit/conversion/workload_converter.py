@@ -1011,8 +1011,13 @@ def convert_opensearch_workload(source_dir: str, output_dir: str, workload_param
     parent = os.path.dirname(target)
     with tempfile.TemporaryDirectory(dir=parent, prefix=".converting-") as stage:
         result = _convert_into(source_dir, os.path.join(stage, os.path.basename(target)), workload_params, shape_field_type)
-        # the stage holds the output and any shared folder a fragment names beside it
-        shutil.copytree(stage, parent, dirs_exist_ok=True)
+        # the stage holds the output and any shared folder a fragment names beside it. Only contents are moved over: copytree
+        # would also give the folders that exist, the parent of the output among them, the permissions of the temporary one
+        for root, _dirs, files in os.walk(stage):
+            into = os.path.normpath(os.path.join(parent, os.path.relpath(root, stage)))
+            os.makedirs(into, exist_ok=True)
+            for name in files:
+                shutil.copyfile(os.path.join(root, name), os.path.join(into, name))
     result["output_dir"] = output_dir
     return result
 

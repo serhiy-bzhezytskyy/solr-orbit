@@ -4445,6 +4445,8 @@ class TestConvertingIntoAnExistingFolder(unittest.TestCase):
         source, out = self._source(top), os.path.join(top, "out")
         convert_opensearch_workload(source, out)
         first = self._files(out)
+        for folder in (top, out):
+            os.chmod(folder, 0o755)
         with open(os.path.join(out, "by-hand.json"), "w", encoding="utf-8") as f:
             f.write("{}")
         with open(os.path.join(source, "files.txt"), "w", encoding="utf-8") as f:
@@ -4453,6 +4455,7 @@ class TestConvertingIntoAnExistingFolder(unittest.TestCase):
         self.assertEqual(out, result["output_dir"])
         self.assertEqual({**first, "files.txt": b"second\n", "by-hand.json": b"{}"}, self._files(out))
         self.assertEqual(["out", "w"], sorted(os.listdir(top)))
+        self.assertEqual([0o755, 0o755], [os.stat(folder).st_mode & 0o777 for folder in (top, out)])
 
 
 class TestIndexSort(unittest.TestCase):
