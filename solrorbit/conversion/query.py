@@ -2067,7 +2067,7 @@ def _top_hit_spec(agg_name: str, agg_def: dict):
     return kind, size, sort_field, order, values
 
 
-def _last_document_facet(agg_name: str, agg_def: dict) -> dict:
+def _last_document_facet(agg_name: str, agg_def: dict, query=None) -> dict:
     """
     A ``top_hits`` or ``top_metrics`` aggregation inside a ``terms`` bucket: the value(s) of the document that sorts first by one field.
 
@@ -2076,6 +2076,20 @@ def _last_document_facet(agg_name: str, agg_def: dict) -> dict:
     on the sort field itself, n buckets long, sorted by the index, with the metric fields as ``max`` facets: a row per distinct
     sort value, not per document.
     """
+    conf = agg_def.get("top_hits")
+    if isinstance(conf, dict) and set(agg_def) == {"top_hits"} and set(conf) <= {"size"} and "sort" not in conf:
+        # no sort: OpenSearch orders by score, and that order is the index order of each engine only when every document scores the same
+        size = conf.get("size", 3)
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise UntranslatableError("top_hits aggregation '%s' has a size that is not translated" % agg_name)
+        if query not in (None, {}, {"match_all": {}}):
+            raise UntranslatableError("top_hits aggregation '%s' without a sort follows the score of the query, which Solr does not "
+                                      "reproduce document by document; it is translated only over a match_all" % agg_name)
+        _TRANSLATION_NOTES.add(
+            "a top_hits without a sort in a bucket, over a match_all (every document scores 1), is a terms facet on the unique key, "
+            "limit = size, ordered by the index, method stream: n documents of the bucket, the lowest ids in Solr and the first in segment "
+            "order in OpenSearch, so the documents differ and the bucket keys and counts are what is compared")
+        return {"type": "terms", "field": "id", "method": "stream", "limit": size, "sort": "index asc"}
     kind, size, sort_field, order, values = _top_hit_spec(agg_name, agg_def)
     pick, direction = ("max", "desc") if order == "desc" else ("min", "asc")
     if kind == "top_hits":
@@ -2408,7 +2422,7 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
             last = {}
             for sub_name in [n for n, d in nested.items() if isinstance(d, dict) and ("top_hits" in d or "top_metrics" in d)]:
                 try:
-                    last[sub_name] = _last_document_facet(sub_name, nested.pop(sub_name))
+                    last[sub_name] = _last_document_facet(sub_name, nested.pop(sub_name), query)
                 except UntranslatableError as exc:
                     if _strict.get():
                         raise

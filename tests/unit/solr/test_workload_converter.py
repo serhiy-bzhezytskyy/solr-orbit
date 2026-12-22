@@ -5658,6 +5658,34 @@ class TestBoundDefaults(unittest.TestCase):
             self.assertIn("date_range_end", _BOUND_DEFAULTS[workload])
 
 
+class TestTopHitsWithoutASortInABucket(unittest.TestCase):
+    """A top_hits with no sort in a terms bucket: the documents come by score, and over a match_all every document scores the same."""
+
+    def _facet(self, top_hits, query=None):
+        from solrorbit.conversion.query import _convert_aggregations_to_facets
+        return _convert_aggregations_to_facets({"by": {"terms": {"field": "status", "size": 5}, "aggs": {"docs": {"top_hits": top_hits}}}}, query)
+
+    def test_over_no_query_it_is_the_first_ids_of_the_bucket_by_the_index(self):
+        for query in (None, {"match_all": {}}):
+            facet = self._facet({"size": 3}, query)
+            self.assertEqual({"type": "terms", "field": "id", "method": "stream", "limit": 3, "sort": "index asc"}, facet["by"]["facet"]["docs"])
+
+    def test_the_size_defaults_to_three_as_in_opensearch(self):
+        self.assertEqual(3, self._facet({}, None)["by"]["facet"]["docs"]["limit"])
+
+    def _left_out(self, top_hits, query):
+        with self.assertLogs("solrorbit.conversion.query", level="WARNING"):
+            facet = self._facet(top_hits, query)
+        self.assertNotIn("docs", facet["by"].get("facet", {}))
+
+    def test_a_query_that_scores_documents_differently_is_left_out(self):
+        self._left_out({"size": 3}, {"match": {"request": "french images"}})
+
+    def test_a_bad_size_or_a_setting_is_left_out(self):
+        for conf in ({"size": 0}, {"size": "3"}, {"size": 3, "_source": ["a"]}):
+            self._left_out(conf, None)
+
+
 class TestTopHitsOfTheWholeRequest(unittest.TestCase):
     BODY = {"size": 0, "query": {"range": {"station.elevation": {"gt": 1000}}},
             "aggs": {"last_temp": {"top_hits": {"size": 1, "sort": {"date": "desc"}, "stored_fields": "_none_", "docvalue_fields": ["TMAX"]}}}}
