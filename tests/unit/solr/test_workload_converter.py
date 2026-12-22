@@ -5258,7 +5258,7 @@ class TestReindexAsAStreamingExpression(unittest.TestCase):
             # the shard and replica counts are template values; the rest of the file is JSON
             return re.sub(r"\{\{ (?:num_shards|replication_factor) \| default\(1\) \}\}", "1", f.read()), result
 
-    def test_the_task_merges_the_exports_of_the_sources_into_the_destination(self):
+    def test_the_task_copies_the_export_of_each_source_in_turn_into_the_destination(self):
         text, result = self._convert()
         out = json.loads(text)
         schedule = out["test_procedures"][0]["schedule"]
@@ -5270,8 +5270,12 @@ class TestReindexAsAStreamingExpression(unittest.TestCase):
         self.assertEqual("streaming-expression", task["operation-type"])
         self.assertEqual(7200, task["request-timeout"])
         expr = task["expression"]
-        self.assertIn("merge(search({{ collection_prefix | default('') }}logs-a,", expr)
-        self.assertIn("{{ collection_prefix | default('') }}logs-b,", expr)
+        # one source at a time: two sources read side by side end at the idle timeout
+        self.assertTrue(expr.startswith("list(commit("), expr)
+        self.assertNotIn("merge(", expr)
+        self.assertEqual(2, expr.count("update({{ collection_prefix | default('') }}reindexed-logs"))
+        self.assertIn("select(search({{ collection_prefix | default('') }}logs-a,", expr)
+        self.assertIn("select(search({{ collection_prefix | default('') }}logs-b,", expr)
         self.assertNotIn("search({{ collection_prefix | default('') }}reindexed-logs", expr)
         self.assertIn("update({{ collection_prefix | default('') }}reindexed-logs", expr)
         self.assertIn('includeStoredFields="true"', expr)
@@ -5283,7 +5287,7 @@ class TestReindexAsAStreamingExpression(unittest.TestCase):
         self.assertEqual("id", fl[0])
         self.assertEqual("@timestamp", fl[-1])
         self.assertNotIn("request_raw", fl)
-        self.assertIn("select(merge(", expr)
+        self.assertIn("select(search(", expr)
         self.assertNotIn('"@timestamp" as', expr)
 
     def test_a_reindex_with_options_is_left_out_with_a_reason(self):

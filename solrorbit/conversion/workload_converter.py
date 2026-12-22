@@ -4791,8 +4791,11 @@ def _reindex_fields(configset_dir: str):
 
 
 def _convert_reindex(op, issues, skipped, output_dir):
-    """Write OpenSearch's reindex of several indexes into one as a streaming expression: ``merge`` of the ``/export`` of each source into
-    ``update`` of the destination, which REINDEXCOLLECTION cannot do (one source, and it creates and locks its own).
+    """Write OpenSearch's reindex of several indexes into one as a streaming expression: ``list`` of one ``update`` of the destination per
+    source, each from the ``/export`` of that source, which REINDEXCOLLECTION cannot do (one source, and it creates and locks its own).
+
+    One source at a time: a ``merge`` of two sources reads them side by side over one connection, and from a few hundred thousand
+    documents one of the two starved until the idle timeout of 60 seconds ended the copy.
 
     The destination is created by the procedure (see ``_add_reindex_target``), from the config set of the first source. A field the
     config set fills by copyField is not read; one with no doc values is read from its stored value (``includeStoredFields``)."""
@@ -4809,10 +4812,12 @@ def _convert_reindex(op, issues, skipped, output_dir):
     prefix = "{{ collection_prefix | default('') }}"
     fl = ",".join(["id"] + [f for f in fields if f != "id"]) if "id" in fields else None
     if fl is None:
-        return _exclude(op, "the schema has no id field to merge the sources on", skipped)
-    searches = ", ".join(f'search({prefix}{c}, q="*:*", fl="{fl}", sort="id asc", qt="/export", includeStoredFields="true")' for c in sources)
-    expression = (f"commit({prefix}{dest}, batchSize=500, update({prefix}{dest}, batchSize=500, "
-                  f"select(merge({searches}, on=\"id asc\"), {', '.join(fields)})))")
+        return _exclude(op, "the schema has no id field to sort the sources by", skipped)
+    copies = []
+    for c in sources:
+        search = f'search({prefix}{c}, q="*:*", fl="{fl}", sort="id asc", qt="/export", includeStoredFields="true")'
+        copies.append(f"commit({prefix}{dest}, batchSize=500, update({prefix}{dest}, batchSize=500, select({search}, {', '.join(fields)})))")
+    expression = f"list({', '.join(copies)})"
     timeout = op.get("request_timeout")
     for key in list(op):
         if key not in ("name",):
@@ -4821,7 +4826,7 @@ def _convert_reindex(op, issues, skipped, output_dir):
     if timeout is not None:
         op["request-timeout"] = timeout
     _reindex_targets[op.get("name", "reindex")] = (dest, sources[0])
-    note = (f"reindex: written as a streaming expression that merges the export of {', '.join(sources)} into '{dest}', which the "
+    note = (f"reindex: written as a streaming expression that copies the export of {', '.join(sources)}, one after the other, into '{dest}', which the "
                   f"procedure creates from the config set of '{sources[0]}'; REINDEXCOLLECTION takes one source and creates and locks its own")
     if note not in issues:
         issues.append(note)
