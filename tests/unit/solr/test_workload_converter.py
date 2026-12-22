@@ -7321,3 +7321,8 @@ class TestTemplatedIndexBodyIsNotCopied(unittest.TestCase):
     def test_a_template_that_cannot_render_is_copied(self):
         copied = self._copy({"indices/broken.json": "{% if %}{"})
         self.assertIn(os.path.join("indices", "broken.json"), copied)
+
+    def test_a_template_that_reaches_into_python_is_copied_and_runs_nothing(self):
+        text = '{{ self.__init__.__globals__ }}{"settings": {}}'
+        copied = self._copy({"indices/hostile.json": text})
+        self.assertIn(os.path.join("indices", "hostile.json"), copied)

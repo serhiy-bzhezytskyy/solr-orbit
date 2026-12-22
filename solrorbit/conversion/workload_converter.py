@@ -4903,8 +4903,9 @@ def _is_index_body(path: str) -> bool:
         if "{%" not in text and "{{" not in text:
             return False
         try:
-            from solrorbit.workload.loader import render_template_from_file
-            data = json.loads(render_template_from_file(path, template_vars=dict(_template_vars)))
+            # sandboxed: the file is only being classified, so a template must not be able to run anything
+            from jinja2.sandbox import ImmutableSandboxedEnvironment
+            data = json.loads(ImmutableSandboxedEnvironment().from_string(text).render(**_template_vars))
         except Exception:  # a template that needs more than the parameters give is not read as an index body
             return False
     return isinstance(data, dict) and any(key in data for key in ("settings", "mappings"))
