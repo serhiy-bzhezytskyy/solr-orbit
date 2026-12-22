@@ -352,7 +352,7 @@ class TestPercentileAndEval(unittest.TestCase):
 
     def test_an_if_eval_summed_in_a_grouping_is_a_computed_column(self):
         expr, _ = self._expr("source = T | eval bad = if(code >= 400, 1, 0) | stats count() as n, sum(bad) as e by span(`@timestamp`, 1h) as hour | sort hour")
-        self.assertIn("if(gteq(code,400),1,0) as bad", expr)
+        self.assertIn("if(isNull(code),0,if(gteq(coalesce(code,400),400),1,0)) as bad", expr)
         self.assertIn("sum(bad)", expr)
         self.assertIn('fl="code,@timestamp"', expr)
 
