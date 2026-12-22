@@ -4407,6 +4407,54 @@ class TestSchemaName(unittest.TestCase):
                 self.assertIn('<schema name="geonames" version="1.6">', f.read())
 
 
+class TestConvertingIntoAnExistingFolder(unittest.TestCase):
+    """--force converts into a folder that already holds a conversion."""
+
+    def _files(self, top):
+        found = {}
+        for root, _dirs, names in os.walk(top):
+            for name in names:
+                if name == "CONVERTED.md":
+                    continue  # carries the time of the conversion
+                with open(os.path.join(root, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(root, name), top)] = f.read()
+        return found
+
+    def _source(self, top):
+        source = os.path.join(top, "w")
+        os.makedirs(os.path.join(source, "common_operations"))
+        files = {
+            "workload.json": '{"indices": [{"name": "w", "body": "index.json"}], "operations": [], "test_procedures": ['
+                             '{"name": "p", "schedule": [{{ benchmark.collect(parts="common_operations/workload_setup.json") }}]}]}',
+            "index.json": '{"mappings": {"properties": {"f": {"type": "keyword"}}}}',
+            "files.txt": "first\n",
+            "common_operations/workload_setup.json": '{{ benchmark.collect(parts="delete_index.json") }},\n'
+                                                     '{{ benchmark.collect(parts="create_index.json") }}',
+            "common_operations/delete_index.json": '{"operation": "delete-index"}',
+            "common_operations/create_index.json": '{"operation": "create-index"}',
+        }
+        for name, text in files.items():
+            with open(os.path.join(source, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        return source
+
+    def test_the_second_conversion_writes_what_the_first_wrote_and_keeps_other_files(self):
+        from solrorbit.conversion.workload_converter import convert_opensearch_workload
+        top = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, top)
+        source, out = self._source(top), os.path.join(top, "out")
+        convert_opensearch_workload(source, out)
+        first = self._files(out)
+        with open(os.path.join(out, "by-hand.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        with open(os.path.join(source, "files.txt"), "w", encoding="utf-8") as f:
+            f.write("second\n")
+        result = convert_opensearch_workload(source, out)
+        self.assertEqual(out, result["output_dir"])
+        self.assertEqual({**first, "files.txt": b"second\n", "by-hand.json": b"{}"}, self._files(out))
+        self.assertEqual(["out", "w"], sorted(os.listdir(top)))
+
+
 class TestIndexSort(unittest.TestCase):
     SCHEMA = ('<schema name="w" version="1.6">\n'
               '  <fieldType name="pdate" class="solr.DatePointField" docValues="true" />\n'

@@ -43,6 +43,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import tokenize
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
@@ -997,6 +998,26 @@ def is_already_converted(output_dir: str) -> bool:
 
 
 def convert_opensearch_workload(source_dir: str, output_dir: str, workload_params: dict | None = None, shape_field_type: str = "rpt") -> dict:
+    """
+    Convert an OpenSearch Benchmark workload into ``output_dir`` (see ``_convert_into``).
+
+    An output folder that already holds files is not converted into: several steps keep what is there, so the result would mix
+    two conversions. The workload is converted into an empty folder beside it and copied over, which replaces every file the
+    conversion writes and keeps the others.
+    """
+    target = os.path.abspath(output_dir)
+    if not (os.path.isdir(target) and os.listdir(target)):
+        return _convert_into(source_dir, output_dir, workload_params, shape_field_type)
+    parent = os.path.dirname(target)
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".converting-") as stage:
+        result = _convert_into(source_dir, os.path.join(stage, os.path.basename(target)), workload_params, shape_field_type)
+        # the stage holds the output and any shared folder a fragment names beside it
+        shutil.copytree(stage, parent, dirs_exist_ok=True)
+    result["output_dir"] = output_dir
+    return result
+
+
+def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None, shape_field_type: str) -> dict:
     """
     Convert an OpenSearch Benchmark workload to a Solr-native workload.
 
