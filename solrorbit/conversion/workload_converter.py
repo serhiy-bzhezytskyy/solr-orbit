@@ -5106,6 +5106,17 @@ def _json_string(text: str) -> str:
         return text
 
 
+_CACHED_AGGREGATION_REASON = ("`cache: true` asks OpenSearch to keep the result of the aggregation; Solr does not cache facet results, "
+                              "so the request would be the same as the uncached one and do the same work")
+
+
+def _is_cached_aggregation(op, op_type):
+    """A search for aggregations alone whose result upstream asks OpenSearch to cache."""
+    body = op.get("body")
+    return op_type == "search" and str(op.get("cache", "")).lower() == "true" and isinstance(body, dict) \
+        and body.get("size") == 0 and bool(body.get("aggs") or body.get("aggregations"))
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -5129,6 +5140,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if (_source_name[0], op_name) in _LEFT_OUT_OPERATIONS:
         return _exclude(op, _LEFT_OUT_OPERATIONS[(_source_name[0], op_name)], skipped)
+
+    if _is_cached_aggregation(op, op_type):
+        return _exclude(op, _CACHED_AGGREGATION_REASON, skipped)
 
     if op_type == "reindex":
         return _convert_reindex(op, issues, skipped, output_dir)

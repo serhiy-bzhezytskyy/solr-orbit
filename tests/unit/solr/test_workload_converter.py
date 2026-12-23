@@ -469,6 +469,25 @@ class TestRenameReachesOnlyReferences(unittest.TestCase):
             self.assertIn("concurrent_segment_search_enabled", skipped[0])
 
 
+class TestCachedAggregationIsLeftOut(unittest.TestCase):
+    def _convert(self, **change):
+        op = {"name": "monthly_agg_cached", "operation-type": "search", "cache": True,
+              "body": {"size": 0, "aggs": {"months": {"date_histogram": {"field": "timestamp", "calendar_interval": "month"}}}}}
+        op.update(change)
+        with mock.patch.dict(convert_module._excluded_operations), mock.patch.dict(convert_module._skip_reasons):
+            skipped = []
+            return _convert_operation(op, [], skipped, "", ""), skipped
+
+    def test_cached_aggregation_is_left_out(self):
+        self.assertEqual((False, ["monthly_facet_cached"]), self._convert())
+
+    def test_uncached_aggregation_stays(self):
+        self.assertTrue(self._convert(cache=False)[0])
+
+    def test_cached_search_that_returns_documents_stays(self):
+        self.assertTrue(self._convert(body={"query": {"match_all": {}}})[0])
+
+
 class TestWorkloadPyTodos(unittest.TestCase):
     """The sources a copied workload.py registers are marked in the file and listed in CONVERTED.md."""
 
