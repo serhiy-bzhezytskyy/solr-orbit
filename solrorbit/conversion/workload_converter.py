@@ -277,7 +277,7 @@ _OP_MAP = {
 }
 
 # Operation types solr-orbit has no runner for and no Solr counterpart to write one against
-_NO_RUNNER_OPS = {"produce-stream-message", "proto-bulk", "proto-search"}
+_NO_RUNNER_OPS = {"produce-stream-message", "proto-bulk", "proto-bulk-vector-data-set", "proto-search"}
 
 # The snapshot operations: Solr backs a collection up to a backup repository that is declared in the node's own configuration
 # (solr.xml, with the paths it may use), so a benchmark cannot create one, and searchable snapshots have no counterpart at all
@@ -313,6 +313,7 @@ _AUTO_DATE_HISTOGRAM_REASON = ("auto_date_histogram picks its bucket interval fr
 
 # put-settings: the workloads use it for search.default_search_timeout, a cluster-wide default timeout for every search
 _OP_REASONS = {
+    "proto-bulk-vector-data-set": ("it indexes over OpenSearch's gRPC transport (protobuf); Solr has no gRPC indexing endpoint"),
     "proto-bulk": ("it indexes over OpenSearch's gRPC transport (protobuf); Solr has no gRPC front end for requests and solr-orbit has no "
                    "runner for this operation type"),
     "proto-search": ("it searches over OpenSearch's gRPC transport (protobuf); Solr has no gRPC front end for requests and solr-orbit has "
@@ -322,9 +323,8 @@ _OP_REASONS = {
                           "text-to-vector model store, which exists once the collection does, and a benchmark cannot know the address of that service"),
     "deploy-ml-model": "a Solr text-to-vector model is a reference to an external embedding service, so there is no model to load into the cluster",
     "delete-ml-model": "the model of a Solr collection lives in the collection's own text-to-vector store, which deleting the collection removes",
-    "put-settings": ("it sets a cluster setting, in the workloads search.default_search_timeout (-1, none, unless the user gives one); "
-                     "Solr has no cluster-wide default, only a timeAllowed default per collection through the request handler's "
-                     "defaults, which can be set only once the collection exists"),
+    "put-settings": ("it sets a cluster setting; only search.default_search_timeout, alone, has a Solr form, a timeAllowed "
+                     "parameter set of the collection"),
 }
 
 # Operations that have no meaningful Solr equivalent (skipped with a note)
@@ -1096,6 +1096,8 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _geo_ll_fields.clear()
     global _has_geo_polygon
     _has_geo_polygon = False
+    global _has_default_timeout
+    _has_default_timeout = False
     _zoneless_date_fields.clear()
     _coerced_integer_fields.clear()
     _string_fields.clear()
@@ -1120,6 +1122,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _geo_point_fields.update(_collect_geo_point_fields(rendered_workload, source_dir))
     _geo_ll_fields.update(_collect_geo_ll_fields(rendered_workload))
     _has_geo_polygon = _contains_key(rendered_workload, "geo_polygon") or _has_polygon_shape(rendered_workload)
+    _has_default_timeout = _contains_key(rendered_workload, _DEFAULT_TIMEOUT_SETTING)
     _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
     _coerced_integer_fields.update(_collect_coerced_integer_fields(rendered_workload, source_dir))
     _string_fields.update(_collect_string_fields(rendered_workload, source_dir))
@@ -1203,6 +1206,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
 
     _rename_setup_parts(output_dir, issues)
     _take_geoip_configsets(output_dir)
+    _apply_default_search_timeout(source_dir, output_dir, _setup["collection"], issues)
     _lengthen_optimize_timeout(output_dir)
 
     # --- Write CONVERTED.md marker ---
@@ -4376,6 +4380,84 @@ def _take_geoip_configsets(output_dir: str):
                     f.write(new_text)
 
 
+_DEFAULT_TIMEOUT_SETTING = "search.default_search_timeout"
+_has_default_timeout = False
+
+# The value is an OpenSearch time value; timeAllowed takes milliseconds. -1 and 0 set nothing. A value that is no number with one
+# of these units is passed on as it is, so that the searches fail on it instead of running without a timeout
+_SET_TIMEOUT_TASK = """{%- set search_timeout = PARAMETER | default(-1) | string %}
+{%- set timeout_factor = 1 if search_timeout.endswith('ms') else 1000 if search_timeout.endswith('s') else 60000 if search_timeout.endswith('m') else 3600000 if search_timeout.endswith('h') else 1 %}
+{%- set timeout_number = search_timeout.rstrip('msh') | float(none) %}
+{%- if search_timeout not in ('-1', '0') %}
+{%- set time_allowed = search_timeout if timeout_number is none else (timeout_number * timeout_factor) | int %}
+{
+  "name": "set-default-search-timeout",
+  "operation": {
+    "operation-type": "raw-request",
+    "method": "POST",
+    "path": "/solr/{{ collection_name | default('COLLECTION') }}/config/params",
+    "body": {"set": {"_SELECT": {"timeAllowed": "{{ time_allowed }}"}, "_QUERY": {"timeAllowed": "{{ time_allowed }}"}}}
+  }
+},
+{%- endif %}"""
+
+
+def _sets_only_default_timeout(op: dict) -> bool:
+    body = op.get("body")
+    settings = [key for scope in body.values() if isinstance(scope, dict) for key in scope] if isinstance(body, dict) else []
+    return settings == [_DEFAULT_TIMEOUT_SETTING]
+
+
+def _apply_default_search_timeout(source_dir: str, output_dir: str, collection: str, issues: list):
+    """Set timeAllowed for the collection in the procedures that set search.default_search_timeout upstream.
+
+    The setting is of the whole cluster and comes before the index is created. timeAllowed is a parameter set of the collection's
+    config set, so the task goes after the step that creates the collection, and only when the parameter gives a timeout. The
+    put-settings task itself is taken out with the other operations that have no runner.
+    """
+    collect = re.compile(r'\{\{\s*benchmark\.collect\(parts="[^"]*create_collection\.json"\)\s*\}\}')
+    setting = re.compile(r'"%s"\s*:\s*"\{\{\s*(\w+)' % re.escape(_DEFAULT_TIMEOUT_SETTING))
+    folder = os.path.join(source_dir, "test_procedures")
+    for root, _dirs, files in os.walk(folder) if os.path.isdir(folder) else []:
+        for entry in sorted(files):
+            if not entry.endswith(".json"):
+                continue
+            relative = os.path.relpath(os.path.join(root, entry), source_dir)
+            with open(os.path.join(root, entry), encoding="utf-8") as f:
+                source = f.read()
+            wanted = {}  # procedure name -> parameter
+            for start, end in _object_spans(source).items():
+                procedure = re.match(r'\{\s*"name"\s*:\s*"([^"]+)"', source[start:end])
+                parameter = setting.search(source, start, end)
+                if procedure and '"schedule"' in source[start:end] and parameter:
+                    wanted[procedure.group(1)] = parameter.group(1)
+            path = os.path.join(output_dir, relative)
+            if not wanted or not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for name, parameter in wanted.items():
+                spans = _object_spans(text)
+                found = [(start, end) for start, end in spans.items()
+                         if re.match(r'\{\s*"name"\s*:\s*"%s"' % re.escape(name), text[start:end]) and '"schedule"' in text[start:end]]
+                if not found:
+                    continue  # the procedure is left out
+                start, end = found[0]
+                creates = [m.end() for m in collect.finditer(text, start, end)]
+                creates += [e for s, e in spans.items() if start < s < end and (task := _INLINE_TASK.match(text[s:e]))
+                            and task.group(1) == "create-collection"]
+                comma = re.compile(r"\s*,").match(text, min(creates)) if creates else None
+                if not comma:
+                    issues.append(f"{relative}: {_DEFAULT_TIMEOUT_SETTING} of procedure '{name}' is not set: no step creates the collection")
+                    continue
+                block = _SET_TIMEOUT_TASK.replace("PARAMETER", parameter).replace("COLLECTION", collection)
+                text = text[:comma.end()] + "\n" + block + text[comma.end():]
+                issues.append(f"{relative}: {_DEFAULT_TIMEOUT_SETTING} of procedure '{name}' is set as timeAllowed of the collection "
+                              f"(/select and /query) after it is created, when {parameter} gives a timeout")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+
 def _default_name(template: str) -> str:
     """The name a template of an operation stands for when its parameters have their defaults."""
     return re.sub(r"\{\{[^}]*?default\(\s*'([^']*)'\s*\)\s*\}\}", r"\1", template)
@@ -5127,6 +5209,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         return _exclude(op, _FLUSH_ALL_REASON, skipped)
 
 
+    if op_type == "put-settings" and _sets_only_default_timeout(op):
+        return False  # not left out: _apply_default_search_timeout sets it where the procedure creates the collection
+
     if op_type in _unsupported_ops() or op_type in _NO_RUNNER_OPS:
         logger.warning("Skipping unsupported operation '%s' (type: %s)", op_name, op_type)
         why = _OP_REASONS.get(op_type) or (_SNAPSHOT_REASON if op_type in _SNAPSHOT_OPS
@@ -5787,6 +5872,10 @@ def _minimal_solrconfig(flatten_documents: bool = False, embeddings=(), combiner
         config = config.replace('<requestHandler name="/query" class="solr.SearchHandler">',
                                 '<searchComponent class="solr.CombinedQueryComponent" name="combined_query"/>\n'
                                 '  <requestHandler name="/query" class="solr.CombinedQuerySearchHandler">')
+    if _has_default_timeout:
+        # the parameter sets that set-default-search-timeout writes
+        for handler, params in (("/select", "_SELECT"), ("/query", "_QUERY")):
+            config = re.sub(r'(<requestHandler name="%s" class="[^"]+")>' % handler, r'\1 useParams="%s">' % params, config)
     if embeddings:
         return config.replace("</config>", _EMBEDDING_PARSER + _embedding_chain(embeddings, flatten_documents) + "</config>")
     return config.replace("</config>", _FLATTEN_CHAIN + "</config>") if flatten_documents else config

@@ -25,6 +25,8 @@ import os
 import re
 import tempfile
 import unittest
+from solrorbit.conversion import workload_converter
+from unittest import mock
 
 from solrorbit.conversion import workload_converter as convert_module
 
@@ -7732,3 +7734,44 @@ class TestIndexBodyParameterIsDropped(unittest.TestCase):
     def test_other_parameters_are_kept(self):
         text = '{\n  "train_index_body": "x",\n  "target_index_name": "t"\n}\n'
         self.assertEqual(self._run({"p.json": text})["p.json"], text)
+
+
+class TestDefaultSearchTimeout(unittest.TestCase):
+    SETTING = """{"operation": {"operation-type": "put-settings", "body": {"transient": {"search.default_search_timeout": "{{default_search_timeout | default(-1)}}"}}}},"""
+    SCHEDULE = """{"name": "p", "schedule": [
+  %s
+  {"operation": {"operation-type": "create-collection", "collection": "c"}},
+  {"operation": "match-all"}
+]}"""
+
+    def _render(self, **params):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as out:
+            for folder, text in ((source, self.SCHEDULE % self.SETTING), (out, self.SCHEDULE % "")):
+                os.makedirs(os.path.join(folder, "test_procedures"))
+                with open(os.path.join(folder, "test_procedures", "default.json"), "w", encoding="utf-8") as f:
+                    f.write(text)
+            workload_converter._apply_default_search_timeout(source, out, "c", [])
+            with open(os.path.join(out, "test_procedures", "default.json"), encoding="utf-8") as f:
+                return json.loads(jinja2.Template(f.read()).render(**params))["schedule"]
+
+    def test_without_a_timeout_the_schedule_is_unchanged(self):
+        for params in ({}, {"default_search_timeout": -1}):
+            self.assertEqual(2, len(self._render(**params)))
+
+    def test_a_timeout_is_set_after_the_collection_is_created(self):
+        for value, millis in (("500ms", "500"), ("2s", "2000"), ("1m", "60000"), (250, "250"), ("soon", "soon")):
+            task = self._render(default_search_timeout=value)[1]
+            self.assertEqual("/solr/c/config/params", task["operation"]["path"])
+            self.assertEqual(millis, task["operation"]["body"]["set"]["_QUERY"]["timeAllowed"])
+
+    def test_the_setting_is_not_reported_as_left_out(self):
+        op = {"operation-type": "put-settings", "body": {"transient": {"search.default_search_timeout": "-1"}}}
+        skipped = []
+        self.assertFalse(workload_converter._convert_operation(op, [], skipped, "", ""))
+        self.assertEqual([], skipped)
+
+    def test_the_handlers_read_the_parameter_sets(self):
+        with mock.patch.object(workload_converter, "_has_default_timeout", True):
+            config = workload_converter._minimal_solrconfig()
+        self.assertIn('name="/select" class="solr.SearchHandler" useParams="_SELECT">', config)
+        self.assertIn('useParams="_QUERY">', config)
