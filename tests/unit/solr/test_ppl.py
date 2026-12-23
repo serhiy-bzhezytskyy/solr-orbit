@@ -164,6 +164,7 @@ class TestPplToSql(unittest.TestCase):
         self.assertIn('bucketSorts="count(*) desc", bucketSizeLimit=10', expr)
         self.assertIn('if(isNull(kept),if(eq(code,"NULL"),"NULL","OTHER"),code) as code', expr)
         self.assertIn("sum(series_count) as count", expr)
+        self.assertIn("adds the rest up as OTHER", ppl.request("source = T | timechart span=1h count() by code")[1])
 
     def test_a_percentile_grouping_keeps_the_group_of_documents_without_an_optional_key(self):
         query = ("source = T | where t > 0 | eval err = if(s >= 500, 1, 0) | stats count() as c, percentile(t, 99) as p, "
@@ -174,6 +175,7 @@ class TestPplToSql(unittest.TestCase):
         self.assertIn('-agent:*", buckets="url"', expr)
         self.assertIn('if(isNull(agent),"NULL",agent) as agent', expr)
         self.assertIn('merge(sort(', expr)
+        self.assertIn("lacks one of agent is grouped under NULL", ppl.request(query)[1])
         ppl.set_optional_keys(())
         self.assertNotIn("merge(", unquote_plus(ppl.request(query)[0]))
 

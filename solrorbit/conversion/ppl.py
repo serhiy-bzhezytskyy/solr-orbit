@@ -1577,10 +1577,16 @@ def request(query, integer_fields=(), numeric_fields=None, date_fields=(), windo
         collection = _collection_text(collection, jinja)
         path = "/solr/%s/stream?expr=%s" % (collection, collection.join(quote_plus(part) for part in expr.split("JJ_COLLECTION")))
         path = path.replace("JJ_START", window[0]).replace("JJ_END", window[1])
+        if " as series_count)" in expr:
+            return path, ("Written as a streaming expression over /export, since Solr's SQL cannot run this statement (%s). As PPL's "
+                          "timechart does, it keeps the ten series with the most documents and adds the rest up as OTHER. The columns are "
+                          "span, the field and count, and a missing value of the field is the series NULL." % sql_refusal)
         if "leftOuterJoin(" in expr:
+            absent = ("A document that lacks one of %s is grouped under NULL by a second facet; one that lacks another group key is in "
+                      "no group." % ", ".join(_OPTIONAL_KEYS) if "merge(" in expr else "A document that lacks a group key is in no group.")
             return path, ("Written as a streaming expression, since Solr's SQL cannot run this statement (%s): a facet for the metrics, "
-                          "joined with a filtered count for each sum of a condition. The columns keep the PPL aliases. A document that lacks "
-                          "a group key is in no group." % sql_refusal)
+                          "joined with a filtered count for each sum of a condition. The columns keep the PPL aliases. %s"
+                          % (sql_refusal, absent))
         note = ("Written as a streaming expression%s, since Solr's SQL cannot run this statement (%s). The columns are named after "
                 "the Solr metrics, such as count(*), not after the PPL aliases, and a missing group key is the string NULL."
                 % ("" if "timeseries(" in expr else " over /export", sql_refusal))
