@@ -158,6 +158,25 @@ class TestPplToSql(unittest.TestCase):
         path, _ = ppl.request("source = T | timechart span=1h count() by code")
         self.assertIn('over="span,code"', unquote_plus(path))
 
+    def test_a_timechart_folds_the_series_beyond_the_tenth_into_other(self):
+        path, _ = ppl.request("source = T | timechart span=1h count() by code")
+        expr = unquote_plus(path)
+        self.assertIn('bucketSorts="count(*) desc", bucketSizeLimit=10', expr)
+        self.assertIn('if(isNull(kept),if(eq(code,"NULL"),"NULL","OTHER"),code) as code', expr)
+        self.assertIn("sum(series_count) as count", expr)
+
+    def test_a_percentile_grouping_keeps_the_group_of_documents_without_an_optional_key(self):
+        query = ("source = T | where t > 0 | eval err = if(s >= 500, 1, 0) | stats count() as c, percentile(t, 99) as p, "
+                 "sum(err) as e by agent, url | where c >= 10 | sort - p | head 25")
+        ppl.set_optional_keys(("agent",))
+        self.addCleanup(ppl.set_optional_keys, ())
+        expr = unquote_plus(ppl.request(query)[0])
+        self.assertIn('-agent:*", buckets="url"', expr)
+        self.assertIn('if(isNull(agent),"NULL",agent) as agent', expr)
+        self.assertIn('merge(sort(', expr)
+        ppl.set_optional_keys(())
+        self.assertNotIn("merge(", unquote_plus(ppl.request(query)[0]))
+
     def test_a_negative_number_is_escaped_in_a_lucene_query(self):
         path, _ = ppl.request("source = T | where x != -1 and y in (-2, 3) | stats percentile(z, 50) as p by k")
         self.assertIn("(x:* -x:\\-1)", unquote_plus(path))

@@ -1089,6 +1089,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     set_schema_fields(())
     _registers_embedding_model.clear()
     set_bound_defaults(_BOUND_DEFAULTS.get(os.path.basename(os.path.abspath(source_dir)), {}))
+    ppl.set_optional_keys(_OPTIONAL_GROUP_KEYS.get(os.path.basename(os.path.abspath(source_dir)), ()))
     _epoch_date_fields.clear()
     _geo_point_fields.clear()
     _geo_ll_fields.clear()
@@ -1263,6 +1264,9 @@ _MULTI_VALUED_FIELDS = {"big5": ("tags",), "sonested": ("tag",), "so": ("tags",)
 # date field refuses it, and an update processor chain does not reach the child documents of a nested field, so the bulk-index
 # operation that loads the collection names the fields and the runner writes the zone (UTC) into them.
 _ZONELESS_DATE_FIELDS = {"sonested": ("creationDate", "date")}
+# Fields that documents of a workload lack, among the documents its PPL statements group (136 rows of the full elb_logs corpus have no
+# user_agent): PPL keeps their group, a streaming facet drops it, so the statement gets a second facet for them.
+_OPTIONAL_GROUP_KEYS = {"elb_logs": ("user_agent",)}
 # The data range of a workload whose histograms are not bounded by their queries. A week of OpenSearch's date_histogram starts on a Monday
 # and its fixed intervals count from the epoch, so the start is a Monday that is also a multiple of 2000 days: 1997-05-19. TAVG is in tenths
 # of a degree and runs from -129.6 to 3045.3 on the full corpus; its buckets are 10 wide and start at a multiple of 10.

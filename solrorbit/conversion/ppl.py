@@ -849,6 +849,8 @@ def _facet(q, keys, aggs, sort_names, limit, spans, evals):
         raise PplUntranslatable("a percentile by a time span needs the window of the data, which the query does not hold")
     if evals:
         raise PplUntranslatable("a percentile next to an eval has no form here")
+    if any(key in _OPTIONAL_KEYS for key in keys):
+        raise PplUntranslatable("a percentile by a field that some documents lack has no form here: a facet would drop their group")
     metrics, names = [], {}
     for fn, expr, alias in aggs:
         m = re.fullmatch(r"PERCENTILE\((.+), ([\d.]+)\)", expr)
@@ -912,28 +914,46 @@ def _flag_facet(q, keys, aggs, evals, having, sort_names, limit, date_fields):
         names[alias] = alias
     if not metrics:
         return None
-    buckets, ordered = _stream_quoted(",".join(keys)), _stream_quoted(",".join("%s asc" % key for key in keys))
-
-    def facet(query, wanted):
-        return "facet(JJ_COLLECTION, q=%s, buckets=%s, bucketSorts=%s, bucketSizeLimit=-1, %s)" % (
-            _stream_quoted(query), buckets, ordered, ", ".join(wanted))
-
-    stream = "sort(%s, by=%s)" % (facet(q, metrics), ordered)
-    for alias, condition in joins:
-        matching = condition if q == "*:*" else "(%s) AND %s" % (q, condition)
-        counted = "select(%s, %s, count(*) as %s)" % (facet(matching, ["count(*)"]), ", ".join(keys), alias)
-        stream = "leftOuterJoin(%s, sort(%s, by=%s), on=%s)" % (stream, counted, ordered, buckets)
-    stream = "select(%s, %s)" % (stream, ", ".join(columns))
-    for condition in having:
-        m = re.fullmatch(r"(`[^`]+`|\w+)\s*(>=|<=|>|<|=)\s*(\d+(?:\.\d+)?)", condition.strip())
-        if not m or _plain_name(m.group(1)) not in names:
-            return None
-        stream = "having(%s, %s(%s,%s))" % (stream, _EVAL_FUNCTIONS[m.group(2)], _plain_name(m.group(1)), m.group(3))
     order = []
     for name, desc in sort_names:
         if name not in names and name not in keys:
             return None
         order.append("%s %s" % (name, "desc" if desc else "asc"))
+
+    def grouped(absent):
+        """The joined rows of the documents that lack the keys *absent*, which no bucket of a ``facet`` holds."""
+        present = [key for key in keys if key not in absent]
+        by_present = _stream_quoted(",".join("%s asc" % key for key in present))
+
+        def facet(query, wanted):
+            return "facet(JJ_COLLECTION, q=%s, buckets=%s, bucketSorts=%s, bucketSizeLimit=-1, %s)" % (
+                _stream_quoted(query), _stream_quoted(",".join(present)), by_present, ", ".join(wanted))
+
+        lacking = ["-%s:*" % key for key in absent]
+        base = " AND ".join(([] if q == "*:*" else ["(%s)" % q]) + lacking) if lacking else q
+        stream = "sort(%s, by=%s)" % (facet(base, metrics), by_present)
+        for alias, condition in joins:
+            matching = condition if base == "*:*" else "(%s) AND %s" % (base, condition)
+            counted = "select(%s, %s, count(*) as %s)" % (facet(matching, ["count(*)"]), ", ".join(present), alias)
+            stream = "leftOuterJoin(%s, sort(%s, by=%s), on=%s)" % (stream, counted, by_present, _stream_quoted(",".join(present)))
+        missing = ['if(isNull(%s),"NULL",%s) as %s' % (key, key, key) for key in absent]
+        return "select(%s, %s)" % (stream, ", ".join([c for c in columns if c not in absent] + missing))
+
+    optional = [key for key in keys if key in _OPTIONAL_KEYS]
+    if optional and (not order or len(optional) == len(keys)):
+        return None
+    subsets = [[key for bit, key in enumerate(optional) if mask >> bit & 1] for mask in range(2 ** len(optional))]
+    streams = [grouped(absent) for absent in subsets]
+    if len(streams) > 1:
+        by_order = _stream_quoted(",".join(order))
+        stream = "merge(%s, on=%s)" % (", ".join("sort(%s, by=%s)" % (s, by_order) for s in streams), by_order)
+    else:
+        stream = streams[0]
+    for condition in having:
+        m = re.fullmatch(r"(`[^`]+`|\w+)\s*(>=|<=|>|<|=)\s*(\d+(?:\.\d+)?)", condition.strip())
+        if not m or _plain_name(m.group(1)) not in names:
+            return None
+        stream = "having(%s, %s(%s,%s))" % (stream, _EVAL_FUNCTIONS[m.group(2)], _plain_name(m.group(1)), m.group(3))
     if order:
         stream = "sort(%s, by=%s)" % (stream, _stream_quoted(",".join(order)))
     if limit is not None:
@@ -1127,8 +1147,35 @@ def _timeseries(q, span, aggs, sort_names, limit, evals, window=("JJ_START/DAY",
     return "sort(%s, by=%s)" % (kept, by) if descending else kept
 
 
+# The fields that some documents of the workload lack among those its statements group, which a ``facet`` would leave out of the answer.
+_OPTIONAL_KEYS = ()
+
+
+def set_optional_keys(keys):
+    global _OPTIONAL_KEYS
+    _OPTIONAL_KEYS = tuple(keys)
+
+
+def _fold_series(rolled, q, field):
+    """PPL's ``timechart`` keeps the ten series with the most documents and adds the rest up as ``OTHER``; a series of no value stays
+    ``NULL``. Every label becomes a string, since the joins and the sorts cannot compare a number with one of these."""
+    label = 'concat(%s,"") as %s' % (field, field)
+    by_field = _stream_quoted("%s asc" % field)
+    totals = "facet(JJ_COLLECTION, q=%s, buckets=%s, bucketSorts=%s, bucketSizeLimit=%d, count(*))" % (
+        _stream_quoted(q), _stream_quoted(field), _stream_quoted("count(*) desc"), _TIMECHART_SERIES)
+    kept = "sort(select(%s, %s, val(1) as kept), by=%s)" % (totals, label, by_field)
+    named = "sort(select(%s, span, %s, count(*) as series_count), by=%s)" % (rolled, label, by_field)
+    labelled = 'select(leftOuterJoin(%s, %s, on=%s), span, if(isNull(kept),if(eq(%s,"NULL"),"NULL","OTHER"),%s) as %s, series_count)' % (
+        named, kept, field, field, field, field)
+    return 'select(hashRollup(%s, over=%s, sum(series_count)), span, %s, sum(series_count) as count)' % (
+        labelled, _stream_quoted("span,%s" % field), field)
+
+
+_TIMECHART_SERIES = 10
+
+
 def _timechart(stage):
-    """``timechart span=1h count() by f`` as the ``stats`` it is, without the folding of the series beyond the tenth into OTHER."""
+    """``timechart span=1h count() by f`` as the ``stats`` it is; ``_fold_series`` then folds the series beyond the tenth into OTHER."""
     m = re.fullmatch(r"timechart\s+span\s*=\s*(\d+\w+)\s+count\(\)\s+by\s+(`[^`]+`|[A-Za-z_@][\w.@]*)", stage.strip(), re.I)
     if not m:
         raise PplUntranslatable("only 'timechart span=N count() by field' is read")
@@ -1169,6 +1216,7 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
     ``min`` and ``max`` of a date field go through ``epoch()``, since the metric reads numbers only; the answer is milliseconds since the epoch.
     """
     numeric = set(integer_fields) if numeric_fields is None else set(numeric_fields)
+    timechart = any(stage.split(" ", 1)[0].lower() == "timechart" for stage in _stages(query))
     stages = [_timechart(stage) if stage.split(" ", 1)[0].lower() == "timechart" else stage for stage in _stages(query)]
     words = [stage.split(" ", 1)[0].lower() for stage in stages]
     if "dedup" in words:
@@ -1383,6 +1431,10 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         rolled = "select(%s, %s)" % (rolled, ", ".join(keys + ["%s as %s" % pair for pair in columns.items()] + list(averages.values())))
     for condition in filters:
         rolled = "having(%s, %s)" % (rolled, condition)
+    if timechart:
+        if filters or order or limit is not None or after or len(keys) != 2:
+            raise PplUntranslatable("only a timechart with nothing after it is read")
+        return _fold_series(rolled, q, keys[1]), collection, jinja, []
     if order:
         rolled = "sort(%s, by=%s)" % (rolled, _stream_quoted(order))
     if limit is not None:
