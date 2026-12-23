@@ -1601,6 +1601,7 @@ def _multi_terms_facet(agg_name: str, agg_def: dict, query=None):
     # what the others hold for it; refine asks them for it
     levels = [{"type": "terms", "field": normalize_field_name(t["field"]), "sort": "count desc", "refine": True,
                "limit": int(size) if i == len(terms) - 1 else -1} for i, t in enumerate(terms)]
+    levels[-1]["overrequest"] = _overrequest(size)
     nested = agg_def.get("aggs") or agg_def.get("aggregations")
     if nested:
         sub = _convert_aggregations_to_facets(nested, query)
@@ -1739,6 +1740,17 @@ def _date_histogram_zones(aggs):
 
 
 _RELATEDNESS = "relatedness($fore,$back)"
+
+
+def _overrequest(size, significant=False):
+    """
+    The ``overrequest`` that makes each shard return as many candidates as OpenSearch's default ``shard_size`` does: ``size * 1.5 + 10``,
+    twice that for a significant_terms or significant_text. None when the size is not a number.
+    """
+    size = 10 if size is None else size
+    if not _is_number(size) or size < 1:
+        return None
+    return int(size * 1.5 + 10) * (2 if significant else 1) - int(size)
 
 
 def _convert_aggregations_to_facets(aggs: dict, query=None) -> dict:
@@ -1898,6 +1910,11 @@ def _significant_text_facet(agg_name: str, agg_def: dict, kind: str = "significa
         facet_def["mincount"] = conf["min_doc_count"]
     if "execution_hint" in conf:
         facet_def["method"] = _EXECUTION_HINT_METHOD[conf["execution_hint"]]
+    overrequest = _overrequest(conf.get("size"), significant=True)
+    if overrequest is not None:
+        facet_def["overrequest"] = overrequest
+    # without refine a term's counts lack what the shards that did not return it hold, and the score is computed from those counts
+    facet_def["refine"] = True
     facet_def["sort"] = "relatedness desc"
     facet_def["facet"] = {"relatedness": _RELATEDNESS}
     nested = agg_def.get("aggs") or agg_def.get("aggregations")
@@ -2406,6 +2423,9 @@ def _convert_single_agg(agg_name: str, agg_def: dict, query=None):
         # Solr's default limit is OpenSearch's default size (10), so only a stated size is carried over
         if "size" in terms_conf:
             facet_def["limit"] = terms_conf["size"]
+        overrequest = _overrequest(terms_conf.get("size"))
+        if overrequest is not None:
+            facet_def["overrequest"] = overrequest
         if hint is not None:
             facet_def["method"] = _EXECUTION_HINT_METHOD[hint]
             _TRANSLATION_NOTES.add(

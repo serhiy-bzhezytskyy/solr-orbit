@@ -481,7 +481,7 @@ _UNUSED_COLLECTIONS = {
 
 # Setup steps written the way solr-orbit-workloads writes them: the collection by name, its config set,
 # and shard and replica counts a run can override (num_shards, replication_factor). Filled per workload.
-_setup = {"collection": None, "shards": 1, "replicas": 0, "sorted": False}
+_setup = {"collection": None, "shards": 1, "replicas": 0, "sorted": False, "source_shards": 1}
 # what a PPL query over several collections is planned with: {name: {"collection": name in the converted workload, "rows": documents}}
 _collection_catalog = {}
 
@@ -1080,7 +1080,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _collection_catalog.clear()
     _excluded_procedures.clear()
     _all_indices.clear()
-    _setup.update(collection=None, shards=1, replicas=0,
+    _setup.update(collection=None, shards=1, replicas=0, source_shards=1,
                   sorted=_declares_index_sort(source_dir) or _declares_fast_settings(source_dir))
     _collections_with_objects.clear()
     set_nested_fields_present(False)
@@ -1149,6 +1149,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
                 _setup["replicas"] = replicas
             # One shard, as solr-orbit-workloads creates its collections, whatever the OpenSearch default is
             shards = _index_default(body_text, "number_of_shards")
+            _setup["source_shards"] = shards or 1
             if shards is not None and shards != _setup["shards"]:
                 issues.append(f"create-collection: num_shards defaults to {_setup['shards']}, as in solr-orbit-workloads; "
                               f"the OpenSearch Benchmark workload defaults number_of_shards to {shards}")
@@ -3696,7 +3697,8 @@ def _sampled_search(body, search_pipeline=None):
         raise ValueError("the request body key(s) %s are not translated" % sorted(lost))
     pick = translate_to_solr_json_dsl({"query": body["query"]} if "query" in body else {}, strict=True,
                                       search_pipeline=search_pipeline)
-    size = sampler.get("shard_size", 100)  # the sampler's default shard_size is 100
+    # OpenSearch takes shard_size documents (default 100) on every shard of the index the workload creates
+    size = sampler.get("shard_size", 100) * _setup.get("source_shards", 1)
     if "queries" in pick:
         if not isinstance(body.get("query"), dict) or "hybrid" not in body["query"]:
             raise ValueError("a request of several queries is a sample picker only for a hybrid query")
@@ -3712,6 +3714,11 @@ def _sampled_search(body, search_pipeline=None):
     # The statistics are computed over the sampled documents, which replace the query and the foreground at run time
     # the page size of a hybrid request belongs to the request that picks the sample, not to the one that counts
     facets = translate_to_solr_json_dsl({"size": 0 if outside else body.get("size", 0), "query": {"match_all": {}}, "aggs": inner}, strict=True)
+    # significant_terms and significant_text leave out a term of fewer than 3 documents unless the request says otherwise
+    for name, spec in inner.items():
+        stated = spec.get("significant_text", spec.get("significant_terms")) if isinstance(spec, dict) else None
+        if stated is not None and "min_doc_count" not in stated and name in facets["facet"]:
+            facets["facet"][name]["mincount"] = 3
     if outside:
         domain, params = [], {}
         for i, name in enumerate(pick["queries"]):

@@ -633,7 +633,8 @@ class TestTermsFacetLimit(unittest.TestCase):
         body = translate_to_solr_json_dsl({"size": 0, "query": {"match": {"alternatenames": "street"}},
                                            "aggs": {"sig": {"significant_text": {"field": "alternatenames"}}}})
         self.assertEqual({"query": "alternatenames:street", "limit": 0,
-                          "facet": {"sig": {"type": "terms", "field": "alternatenames", "sort": "relatedness desc",
+                          "facet": {"sig": {"type": "terms", "field": "alternatenames", "overrequest": 40, "refine": True,
+                                            "sort": "relatedness desc",
                                             "facet": {"relatedness": "relatedness($fore,$back)"}}},
                           "params": {"fore": "alternatenames:street", "back": "*:*"}}, body)
 
@@ -641,8 +642,9 @@ class TestTermsFacetLimit(unittest.TestCase):
         body = translate_to_solr_json_dsl({"size": 0, "query": {"match": {"message": "x"}}, "aggs": {
             "streams": {"terms": {"field": "aws.cloudwatch.log_stream", "size": 10},
                         "aggs": {"sig": {"significant_terms": {"field": "process.name"}}}}}})
-        self.assertEqual({"type": "terms", "field": "aws_cloudwatch_log_stream", "limit": 10,
-                          "facet": {"sig": {"type": "terms", "field": "process_name", "sort": "relatedness desc",
+        self.assertEqual({"type": "terms", "field": "aws_cloudwatch_log_stream", "limit": 10, "overrequest": 15,
+                          "facet": {"sig": {"type": "terms", "field": "process_name", "overrequest": 40, "refine": True,
+                                            "sort": "relatedness desc",
                                             "facet": {"relatedness": "relatedness($fore,$back)"}}}}, body["facet"]["streams"])
         self.assertEqual({"fore": "message:x", "back": "*:*"}, body["params"])
 
@@ -680,7 +682,7 @@ class TestTermsFacetLimit(unittest.TestCase):
 
     def test_no_size_no_limit(self):
         body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country"}}}})
-        self.assertEqual({"type": "terms", "field": "country"}, body["facet"]["c"])
+        self.assertEqual({"type": "terms", "field": "country", "overrequest": 15}, body["facet"]["c"])
 
     def test_a_stated_size_becomes_the_limit(self):
         body = translate_to_solr_json_dsl({"size": 0, "aggs": {"c": {"terms": {"field": "country", "size": 50000}}}})
@@ -1091,7 +1093,7 @@ class TestMultiTermsAggregation(unittest.TestCase):
         self.assertEqual({"type": "terms", "field": "process_name", "sort": "count desc", "refine": True, "limit": -1,
                           "facet": {"t1": {"type": "terms", "field": "cloud_region", "sort": "count desc", "refine": True, "limit": -1,
                                            "facet": {"t2": {"type": "terms", "field": "host_name", "sort": "count desc",
-                                                            "refine": True, "limit": 5}}}}},
+                                                            "refine": True, "limit": 5, "overrequest": 12}}}}},
                          facet)
 
     def test_size_defaults_to_ten_as_in_opensearch(self):
@@ -2175,7 +2177,7 @@ class TestSearchBodiesWithoutAQuery(unittest.TestCase):
                                                                   "aggs": {"total": {"sum": {"field": "population"}}}}}})
         self.assertEqual("*:*", body["query"])
         self.assertEqual(0, body["limit"])
-        self.assertEqual({"type": "terms", "field": "country_code_raw", "facet": {"total": "sum(population)"}},
+        self.assertEqual({"type": "terms", "field": "country_code_raw", "overrequest": 15, "facet": {"total": "sum(population)"}},
                          body["facet"]["by_country"])
 
     def test_size_only_body_is_translated(self):
@@ -4143,7 +4145,7 @@ class TestWhatStrictModeRefuses(unittest.TestCase):
         for option in ({"include": "a.*"}, {"missing": "n/a"}, {"order": {"_count": "asc"}}, {"min_doc_count": 5}):
             with self.assertRaises(UntranslatableError, msg=str(option)):
                 self._strict({"aggs": {"a": {"terms": dict({"field": "f", "size": 3}, **option)}}})
-        self.assertEqual({"type": "terms", "field": "f", "limit": 3},
+        self.assertEqual({"type": "terms", "field": "f", "limit": 3, "overrequest": 11},
                          self._strict({"aggs": {"a": {"terms": {"field": "f", "size": 3}}}})["facet"]["a"])
 
     def test_an_aggregation_with_no_field_is_refused_where_it_used_to_be_dropped(self):
@@ -6880,6 +6882,16 @@ class TestSampledSearch(unittest.TestCase):
         self.assertEqual(100, _sampled_search(self._body(sampler={}))[0]["size"])
         self.assertEqual(7, _sampled_search(self._body(sampler={"shard_size": 7}))[0]["size"])
 
+    def test_the_sample_is_shard_size_documents_per_shard_of_the_source_index(self):
+        from solrorbit.conversion import workload_converter
+        with unittest.mock.patch.dict(workload_converter._setup, {"source_shards": 5}):
+            self.assertEqual(500, _sampled_search(self._body())[0]["size"])
+
+    def test_significant_text_in_a_sample_leaves_out_a_term_of_fewer_than_three_documents(self):
+        self.assertEqual(3, _sampled_search(self._body())[1]["facet"]["sig"]["mincount"])
+        stated = {"s": {"sampler": {}, "aggs": {"sig": {"significant_text": {"field": "alternatenames", "min_doc_count": 1}}}}}
+        self.assertEqual(1, _sampled_search(self._body(aggs=stated))[1]["facet"]["sig"]["mincount"])
+
     def test_the_query_filters_pick_the_sample(self):
         query = {"bool": {"must": [{"match": {"alternatenames": "street"}}], "filter": [{"term": {"feature_class": "S"}}]}}
         sample, facets = _sampled_search(self._body(query=query))
@@ -6926,7 +6938,7 @@ class TestSampledSearch(unittest.TestCase):
         self.assertNotIn("limit", sample["request"])
         self.assertNotIn("shards.rows", sample["request"]["params"])  # the runner sets it to the sample size
         self.assertEqual(0, facets["limit"])
-        self.assertEqual({"type": "terms", "field": "text", "limit": 3}, facets["facet"]["t"])
+        self.assertEqual({"type": "terms", "field": "text", "limit": 3, "overrequest": 11}, facets["facet"]["t"])
         self.assertEqual({"query": "{!bool should=$d0 should=$d1}"}, facets["facet"]["f_one"]["domain"])
         self.assertEqual("{!lucene}" + sample["request"]["queries"]["q0"]["lucene"]["query"], facets["params"]["d0"])
         self.assertEqual(sample["request"]["queries"]["q1"], facets["params"]["d1"])
