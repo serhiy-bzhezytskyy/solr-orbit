@@ -3714,11 +3714,6 @@ def _sampled_search(body, search_pipeline=None):
     # The statistics are computed over the sampled documents, which replace the query and the foreground at run time
     # the page size of a hybrid request belongs to the request that picks the sample, not to the one that counts
     facets = translate_to_solr_json_dsl({"size": 0 if outside else body.get("size", 0), "query": {"match_all": {}}, "aggs": inner}, strict=True)
-    # significant_terms and significant_text leave out a term of fewer than 3 documents unless the request says otherwise
-    for name, spec in inner.items():
-        stated = spec.get("significant_text", spec.get("significant_terms")) if isinstance(spec, dict) else None
-        if stated is not None and "min_doc_count" not in stated and name in facets["facet"]:
-            facets["facet"][name]["mincount"] = 3
     if outside:
         domain, params = [], {}
         for i, name in enumerate(pick["queries"]):

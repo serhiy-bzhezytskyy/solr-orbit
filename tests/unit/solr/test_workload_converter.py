@@ -633,7 +633,7 @@ class TestTermsFacetLimit(unittest.TestCase):
         body = translate_to_solr_json_dsl({"size": 0, "query": {"match": {"alternatenames": "street"}},
                                            "aggs": {"sig": {"significant_text": {"field": "alternatenames"}}}})
         self.assertEqual({"query": "alternatenames:street", "limit": 0,
-                          "facet": {"sig": {"type": "terms", "field": "alternatenames", "overrequest": 40, "refine": True,
+                          "facet": {"sig": {"type": "terms", "field": "alternatenames", "mincount": 3, "overrequest": 40, "refine": True,
                                             "sort": "relatedness desc",
                                             "facet": {"relatedness": "relatedness($fore,$back)"}}},
                           "params": {"fore": "alternatenames:street", "back": "*:*"}}, body)
@@ -643,7 +643,7 @@ class TestTermsFacetLimit(unittest.TestCase):
             "streams": {"terms": {"field": "aws.cloudwatch.log_stream", "size": 10},
                         "aggs": {"sig": {"significant_terms": {"field": "process.name"}}}}}})
         self.assertEqual({"type": "terms", "field": "aws_cloudwatch_log_stream", "limit": 10, "overrequest": 15,
-                          "facet": {"sig": {"type": "terms", "field": "process_name", "overrequest": 40, "refine": True,
+                          "facet": {"sig": {"type": "terms", "field": "process_name", "mincount": 3, "overrequest": 40, "refine": True,
                                             "sort": "relatedness desc",
                                             "facet": {"relatedness": "relatedness($fore,$back)"}}}}, body["facet"]["streams"])
         self.assertEqual({"fore": "message:x", "back": "*:*"}, body["params"])
@@ -6887,7 +6887,7 @@ class TestSampledSearch(unittest.TestCase):
         with unittest.mock.patch.dict(workload_converter._setup, {"source_shards": 5}):
             self.assertEqual(500, _sampled_search(self._body())[0]["size"])
 
-    def test_significant_text_in_a_sample_leaves_out_a_term_of_fewer_than_three_documents(self):
+    def test_significant_text_leaves_out_a_term_of_fewer_than_three_documents_unless_stated(self):
         self.assertEqual(3, _sampled_search(self._body())[1]["facet"]["sig"]["mincount"])
         stated = {"s": {"sampler": {}, "aggs": {"sig": {"significant_text": {"field": "alternatenames", "min_doc_count": 1}}}}}
         self.assertEqual(1, _sampled_search(self._body(aggs=stated))[1]["facet"]["sig"]["mincount"])

@@ -1890,8 +1890,8 @@ def _significant_text_facet(agg_name: str, agg_def: dict, kind: str = "significa
     is that bucket, as in OpenSearch; the foreground and background counts of each term are exact.
 
     The score is not OpenSearch's JLH and no text is re-analysed; the counts and the order of the terms are what
-    agree. ``min_doc_count`` and ``size`` are carried when stated; each engine keeps its own defaults otherwise
-    (OpenSearch 3 and 10, Solr 1 and 10). Any other setting (a background filter, a heuristic, duplicate filtering) changes the answer in a way that was not
+    agree. ``size`` is carried when stated (both engines default to 10) and ``min_doc_count`` always, with OpenSearch's default
+    of 3. Any other setting (a background filter, a heuristic, duplicate filtering) changes the answer in a way that was not
     compared, so it is refused rather than dropped; sub-aggregations are carried.
     """
     conf = agg_def[kind]
@@ -1906,8 +1906,8 @@ def _significant_text_facet(agg_name: str, agg_def: dict, kind: str = "significa
     facet_def = {"type": "terms", "field": field}
     if "size" in conf:
         facet_def["limit"] = conf["size"]
-    if "min_doc_count" in conf:
-        facet_def["mincount"] = conf["min_doc_count"]
+    # OpenSearch leaves out a term of fewer than 3 documents unless the request says otherwise; Solr's default is 1
+    facet_def["mincount"] = conf.get("min_doc_count", 3)
     if "execution_hint" in conf:
         facet_def["method"] = _EXECUTION_HINT_METHOD[conf["execution_hint"]]
     overrequest = _overrequest(conf.get("size"), significant=True)
