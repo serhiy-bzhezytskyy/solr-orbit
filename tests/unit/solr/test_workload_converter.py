@@ -5164,6 +5164,10 @@ class TestZonelessDateFields(unittest.TestCase):
     def test_a_mapping_without_an_integer_adds_no_coercion(self):
         self.assertNotIn("coerce-integer-fields", self._bulk_op({"host": {"type": "keyword"}}))
 
+    def test_bulk_names_the_string_fields(self):
+        op = self._bulk_op({"phrase": {"type": "keyword"}, "title": {"type": "text"}, "size": {"type": "integer"}})
+        self.assertEqual(["phrase", "title"], op["empty-string-fields"])
+
 
 class TestEpochDateFields(unittest.TestCase):
     """A bulk operation names the date fields whose corpus values are epoch numbers: `pdate` takes ISO-8601 only."""

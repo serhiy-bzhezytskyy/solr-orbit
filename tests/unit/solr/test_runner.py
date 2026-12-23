@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import requests
 
+from solrorbit.client import SolrClient
 from solrorbit import exceptions
 from solrorbit.worker_coordinator.runner import (
     RawRequest,
@@ -334,6 +335,27 @@ class TestSolrBulkIndex(unittest.TestCase):
         self.assertEqual(1, mock_sc.add.call_count)
         added_docs = mock_sc.add.call_args[0][1]
         self.assertEqual(3, len(added_docs))
+
+
+class TestSolrBulkIndexEmptyStrings(unittest.TestCase):
+    def _added(self, doc, **extra):
+        mock_sc = MagicMock()
+        mock_sc.add.return_value = None
+        params = {"collection": "test", "corpus": [json.dumps(doc)], "bulk-size": 500}
+        params.update(extra)
+        _run(SolrBulkIndex()(mock_sc, params))
+        return mock_sc.add.call_args[0][1][0]
+
+    def test_an_empty_string_stays_only_in_a_named_string_field(self):
+        added = self._added({"id": "1", "phrase": "", "size": ""}, **{"empty-string-fields": ["phrase"]})
+        self.assertEqual({"id": "1", "phrase": ""}, added)
+
+    def test_without_the_list_empty_strings_are_left_out(self):
+        self.assertEqual({"id": "1"}, self._added({"id": "1", "phrase": ""}))
+
+    def test_the_client_sends_an_empty_string(self):
+        solr = SolrClient(host="localhost", port=8983)._get_pysolr("test")
+        self.assertEqual({"a": "", "b": 0}, solr._build_json_doc({"a": "", "b": 0, "c": None}))
 
 
 class TestSolrBulkIndexHandler(unittest.TestCase):

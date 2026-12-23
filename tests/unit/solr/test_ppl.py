@@ -38,7 +38,7 @@ class TestPplToSql(unittest.TestCase):
         self.assertNotIn("LIMIT", sql("source = T | where AdvEngineID!=0 | stats count() by AdvEngineID | sort - `count()`"))
 
     def test_the_empty_string_is_not_indexed(self):
-        self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE SearchPhrase IS NOT NULL GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
+        self.assertEqual("SELECT SearchPhrase, COUNT(*) AS c FROM T WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10",
                          sql("source = T | where SearchPhrase != '' | stats count() as c by SearchPhrase | sort - c | head 10"))
 
     def test_a_like_with_letters_is_not_written_as_sql_because_ppl_ignores_case_and_sql_like_does_not(self):
@@ -440,7 +440,7 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
 
     def test_conditions_in_the_query_syntax(self):
         expr, _, _ = self._expr("source = T | where x >= 3 and (y = 'p q' or y in ('r','s')) and not z = 'w' and u != '' | sort `@timestamp` | head 3 | fields a")
-        self.assertIn('q="(x:[3 TO *] AND (y:\\"p q\\" OR y:(\\"r\\" OR \\"s\\")) AND (z:* -z:\\"w\\") AND u:*)"', expr)
+        self.assertIn('q="(x:[3 TO *] AND (y:\\"p q\\" OR y:(\\"r\\" OR \\"s\\")) AND (z:* -z:\\"w\\") AND u:?*)"', expr)
 
 
 class TestIsNotNullAndASelectionOfEveryField(unittest.TestCase):

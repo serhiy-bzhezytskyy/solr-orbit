@@ -495,6 +495,7 @@ _geo_ll_fields = set()
 _has_geo_polygon = False
 _zoneless_date_fields = set()
 _coerced_integer_fields = set()
+_string_fields = set()
 _EPOCH_UNITS = ("epoch_second", "epoch_millis")
 
 # Names of the collections the workload declares, in declaration order. A target such as `logs-*` is an OpenSearch
@@ -1097,6 +1098,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _has_geo_polygon = False
     _zoneless_date_fields.clear()
     _coerced_integer_fields.clear()
+    _string_fields.clear()
     _declared_collections.clear()
     _expressions.clear()
     _expression_geo_fields.clear()
@@ -1120,6 +1122,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _has_geo_polygon = _contains_key(rendered_workload, "geo_polygon") or _has_polygon_shape(rendered_workload)
     _zoneless_date_fields.update(_collect_zoneless_date_fields(rendered_workload, source_dir))
     _coerced_integer_fields.update(_collect_coerced_integer_fields(rendered_workload, source_dir))
+    _string_fields.update(_collect_string_fields(rendered_workload, source_dir))
 
     workload_name = os.path.basename(os.path.abspath(source_dir))
     unused = {name: why for (workload, name), why in _UNUSED_COLLECTIONS.items() if workload == workload_name}
@@ -1393,6 +1396,9 @@ def _collect_zoneless_date_fields(rendered_workload: dict, source_dir: str) -> s
     return found
 
 
+_STRING_TYPES = ("keyword", "text", "match_only_text", "wildcard", "constant_keyword", "search_as_you_type")
+
+
 def _collect_coerced_integer_fields(rendered_workload: dict, source_dir: str) -> set:
     """Names of the ``byte``, ``short``, ``integer`` and ``long`` fields of the workload's index mappings that coerce, at any depth.
 
@@ -1506,6 +1512,28 @@ def _collect_geo_point_fields(rendered_workload: dict, source_dir: str) -> set:
         except Exception:
             continue  # reported by _generate_configsets_from_indices
     return found
+
+
+def _collect_string_fields(rendered_workload: dict, source_dir: str) -> set:
+    """Top-level names that are a string field in every index mapping that has them.
+
+    OpenSearch keeps an empty string as a value of such a field. A Solr field of another type refuses one, so the bulk operation
+    names the string fields and the runner leaves an empty string out of every other field.
+    """
+    strings, others = set(), set()
+    for index in rendered_workload.get("indices", []):
+        body_file = index.get("body")
+        body_abs = os.path.join(source_dir, body_file) if body_file else None
+        if not body_abs or not os.path.isfile(body_abs):
+            continue
+        try:
+            properties = _load_workload_json(body_abs).get("mappings", {}).get("properties", {})
+        except Exception:
+            continue  # reported by _generate_configsets_from_indices
+        for name, config in properties.items():
+            if isinstance(config, dict):
+                (strings if config.get("type") in _STRING_TYPES else others).add(name)
+    return strings - others
 
 
 def _collect_ingest_pipelines(rendered_workload: dict):
@@ -5131,6 +5159,8 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         op.setdefault("zoneless-date-fields", sorted(_zoneless_date_fields | set(_ZONELESS_DATE_FIELDS.get(_setup["collection"], ()))))
     if op.get("operation-type") == "bulk-index" and _coerced_integer_fields:
         op.setdefault("coerce-integer-fields", sorted(_coerced_integer_fields))
+    if op.get("operation-type") == "bulk-index" and _string_fields:
+        op.setdefault("empty-string-fields", sorted(_string_fields))
     if op.get("operation-type") == "bulk-index" and _epoch_date_fields:
         op.setdefault("epoch-date-fields", dict(_epoch_date_fields))
     if op.get("operation-type") == "bulk-index" and _geo_point_fields:

@@ -597,7 +597,13 @@ class SolrClient(RequestContextHolder):  # pylint: disable=too-many-public-metho
             session.trust_env = False  # fork-safe on macOS (no CFNetwork proxy detection)
             if self._username and self._password:
                 session.auth = (self._username, self._password)
-            self._pysolr_clients[collection] = pysolr.Solr(
+
+            class _Solr(pysolr.Solr):
+                def _is_null_value(self, value):
+                    # pysolr also leaves out an empty string; what a field stores is for the caller to decide
+                    return value is None
+
+            self._pysolr_clients[collection] = _Solr(
                 url, timeout=self._timeout, always_commit=False, session=session)
         return self._pysolr_clients[collection]
 

@@ -1124,6 +1124,12 @@ class SolrRunner(Runner):
 # Runner: bulk-index
 # ---------------------------------------------------------------------------
 
+def _drop_empty_strings(doc, keep):
+    """Remove the top-level empty strings of the fields that are not in ``keep``."""
+    for name in [name for name, value in doc.items() if value == "" and name not in keep]:
+        del doc[name]
+
+
 class SolrBulkIndex(SolrRunner):
     """
     Index documents from an NDJSON corpus into Solr.
@@ -1135,6 +1141,8 @@ class SolrBulkIndex(SolrRunner):
       - ``zoneless-date-fields``: names of fields whose dates carry no zone; the zone (UTC) is written into them at any depth
       - ``geo-point-fields``: names of the fields that hold a geo point; a ``[lon, lat]`` array or a ``{"lon", "lat"}`` object in one is sent as ``"lat,lon"``, at any depth
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
+      - ``empty-string-fields``: names of the string fields, in which an empty string is stored as a value; in any other field it
+        is left out, because a numeric, date or point field refuses it
       - ``coerce-integer-fields``: names of integer fields whose fraction is dropped (``"800.94"`` is stored as ``800``, as OpenSearch coerces)
       - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
         these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes
@@ -1159,6 +1167,7 @@ class SolrBulkIndex(SolrRunner):
         zoneless_fields = frozenset(params.get("zoneless-date-fields") or ())
         geo_point_fields = frozenset(params.get("geo-point-fields") or ())
         coerce_fields = frozenset(params.get("coerce-integer-fields") or ())
+        empty_string_fields = frozenset(params.get("empty-string-fields") or ())
         total_docs = 0
         errors = 0
 
@@ -1172,6 +1181,7 @@ class SolrBulkIndex(SolrRunner):
                 _coerce_integers(doc, coerce_fields)
             if geo_point_fields:
                 _write_lat_lon_into_geo_points(doc, geo_point_fields)
+            _drop_empty_strings(doc, empty_string_fields)
             batch.append(doc)
             if len(batch) >= batch_size:
                 total_docs += len(batch)

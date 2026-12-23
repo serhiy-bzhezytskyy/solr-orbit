@@ -23,7 +23,7 @@ Conventions that Solr's SQL needs and PPL does not have:
 
 * a field named ``@...`` in a selection, a sort or an aggregate is refused: Solr's ``fl`` fails on a list that starts with such a name;
 * a selection of every field is refused, since ``SELECT *`` fails on a schema with fields the handler cannot export;
-* an empty string is not indexed, so ``field != ''`` is ``field IS NOT NULL``;
+* an empty string is a value, so ``field != ''`` stays in SQL and is ``field:?*`` in a Solr query;
 * an unaliased ``count()`` of a grouping is aliased ``c``, since the handler sorts by a named column;
 * ``AVG`` of a column of an integer type is cast to ``DOUBLE``, otherwise the handler returns the integer part;
 * a selection without ``head`` is limited to 100000 rows, as the handler needs a limit; a grouping without ``head`` has none in the default mode, since PPL returns every group, and 100000 in ``map_reduce``, which would otherwise return 100 groups;
@@ -181,7 +181,7 @@ class _Conditions:
     def _compare(self, left, op, right, right_kind):
         if right == "''":
             if op in ("!=", "<>"):
-                return "%s IS NOT NULL" % left  # an empty string is not indexed
+                return "%s <> ''" % left
             raise PplUntranslatable("a comparison with the empty string other than != has no form here")
         return "%s %s %s" % (left, "<>" if op == "!=" else op, right)
 
@@ -412,7 +412,7 @@ class _LuceneConditions(_Conditions):
             right += " 00:00:00"  # PPL reads a date as its midnight; Solr refuses a date without a time
         if right == "" and right_kind == "str":
             if op in ("!=", "<>"):
-                return "%s:*" % left  # an empty string is not indexed
+                return "%s:?*" % left  # at least one character
             raise PplUntranslatable("a comparison with the empty string other than != has no form here")
         if op == "=":
             return "%s:%s" % (left, self._value(right, right_kind))
@@ -1531,7 +1531,7 @@ def _host_groups(query):
     collection, jinja = _parse(source, ())[:2]
     host = 'valueAt(split(concat(%s,"/a/b/c"),"/"),2)' % field
     stripped = 'valueAt(split(concat("www.",%s),"^www[.](www[.](?=.))?"),1)' % host
-    keyed = 'select(search(JJ_COLLECTION, q="%s:[* TO *]", fl="%s", sort="%s asc", qt="/export"), %s, %%sif(matches(%s,%s),%s,%s) as %s)' % (
+    keyed = 'select(search(JJ_COLLECTION, q="%s:?*", fl="%s", sort="%s asc", qt="/export"), %s, %%sif(matches(%s,%s),%s,%s) as %s)' % (
         field, field, field, field, field, _stream_quoted("^https?://[^/]+/.*$"), stripped, field, key)
     measured = keyed % ("sub(length(split(%s,\"\")),1) as length_of, " % field)
     totals = 'having(rollup(sort(%s, by="%s asc"), over="%s", count(*), avg(length_of)), gt(count(*),%s))' % (measured, key, key, more.group(1))

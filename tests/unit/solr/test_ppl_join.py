@@ -125,7 +125,7 @@ class TestGroupsByTheHostOfAUrl(unittest.TestCase):
         path, note = ppl.request(self.QUERY)
         out = unquote_plus(path)
         self.assertTrue(path.startswith("/solr/{{ collection_name | default('hits') }}/stream?expr="), path[:80])
-        self.assertIn('unique(sort(select(search({{ collection_name | default(\'hits\') }}, q="Referer:[* TO *]"', out)
+        self.assertIn('unique(sort(select(search({{ collection_name | default(\'hits\') }}, q="Referer:?*"', out)
         self.assertIn('by="k asc, Referer asc"), over="k"), hashed=sort(having(', out)
         self.assertIn("gt(count(*),100000)", out)
         self.assertIn('k, avg(length_of) as l, count(*) as c, Referer as min_Referer), sort="l desc")', out)
