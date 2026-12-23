@@ -5948,10 +5948,10 @@ class TestBoundDefaults(unittest.TestCase):
     def test_a_workload_with_defaults_gets_its_data_range_as_the_default_of_each_parameter(self):
         from solrorbit.conversion.query import set_bound_defaults
         set_bound_defaults({"date_range_start": "1997-05-19T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z",
-                            "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"})
+                            "TAVG_histogram_start": "-130", "TAVG_histogram_end": "3050"})
         facets = _convert_aggregations_to_facets(self.AGGS)
         self.assertEqual("{{ date_range_start | default('1997-05-19T00:00:00Z') }}", facets["w"]["start"])
-        self.assertEqual("{{ TAVG_histogram_end | default('2730') }}", facets["t"]["end"])
+        self.assertEqual("{{ TAVG_histogram_end | default('3050') }}", facets["t"]["end"])
 
 
     def test_the_workloads_whose_histograms_have_no_bounds_in_their_queries_carry_their_measured_data_range(self):

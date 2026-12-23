@@ -1265,9 +1265,9 @@ _MULTI_VALUED_FIELDS = {"big5": ("tags",), "sonested": ("tag",), "so": ("tags",)
 _ZONELESS_DATE_FIELDS = {"sonested": ("creationDate", "date")}
 # The data range of a workload whose histograms are not bounded by their queries. A week of OpenSearch's date_histogram starts on a Monday
 # and its fixed intervals count from the epoch, so the start is a Monday that is also a multiple of 2000 days: 1997-05-19. TAVG is in tenths
-# of a degree; its buckets are 10 wide and start at a multiple of 10.
+# of a degree and runs from -129.6 to 3045.3 on the full corpus; its buckets are 10 wide and start at a multiple of 10.
 _BOUND_DEFAULTS = {"noaa": {"date_range_start": "1997-05-19T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z",
-                            "TAVG_histogram_start": "-100", "TAVG_histogram_end": "2730"},
+                            "TAVG_histogram_start": "-130", "TAVG_histogram_end": "3050"},
                    # the same corpus; its histogram is monthly (calendar_interval 1M), so the first bucket starts on the first of a month
                    "noaa_semantic_search": {"date_range_start": "1997-05-01T00:00:00Z", "date_range_end": "2017-01-01T00:00:00Z"},
                    # Measured on the full corpus of each (big5-histogram-bounds and http_logs notes): the first and last hour that hold a
