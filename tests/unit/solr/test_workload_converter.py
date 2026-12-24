@@ -7867,3 +7867,53 @@ class TestDefaultSearchTimeout(unittest.TestCase):
             config = workload_converter._minimal_solrconfig()
         self.assertIn('name="/select" class="solr.SearchHandler" useParams="_SELECT">', config)
         self.assertIn('useParams="_QUERY">', config)
+
+
+class TestConditionalMembersAreKept(unittest.TestCase):
+    """An `{% if %}` block between the members of an object stays in the output and the object around it is still converted."""
+
+    def _convert(self, text, data_change):
+        data, tokens = convert_module._parse_jinja_fragment(text, wrap_array=True, members=True)
+        data_change(data[0])
+        return convert_module._serialise_jinja_fragment(data, tokens, wrap_array=True)
+
+    def _render(self, text, **params):
+        import jinja2
+        return json.loads(jinja2.Environment().from_string(text).render(**params))
+
+    def test_a_block_whose_commas_trail_stands_first_in_its_object(self):
+        source = ('{"name": "q", {% if a is defined %}"k": {{ a }},{% elif b is defined %}"max_distance": {{ b }},{% endif %} '
+                  '"index": "i"}')
+        out = self._convert(source, lambda op: op.__setitem__("collection", op.pop("index")))
+        self.assertEqual({"name": "q", "collection": "i"}, self._render(out))
+        self.assertEqual({"name": "q", "collection": "i", "k": 5}, self._render(out, a=5))
+        self.assertEqual({"name": "q", "collection": "i", "max_distance": 2}, self._render(out, b=2))
+
+    def test_a_block_whose_commas_lead_stands_last_in_its_object(self):
+        source = '{"name": "q"{% if a is defined %}, "p": {{ a }}{% endif %}, "index": "i"}'
+        out = self._convert(source, lambda op: op.__setitem__("collection", op.pop("index")))
+        self.assertEqual({"name": "q", "collection": "i"}, self._render(out))
+        self.assertEqual({"name": "q", "collection": "i", "p": 1}, self._render(out, a=1))
+
+    def test_a_block_that_is_not_object_members_is_one_token_as_before(self):
+        source = '{"name": "q", "size": {% if a %}1{% else %}2{% endif %}}'
+        out = self._convert(source, lambda op: None)
+        self.assertNotIn("__J", out)
+        self.assertEqual({"name": "q", "size": 2}, self._render(out))
+
+
+class TestConditionsSurviveAConversionWithParameters(unittest.TestCase):
+    def test_a_conditional_member_stays_and_the_operation_is_converted(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(src, "operations"))
+            with open(os.path.join(src, "operations", "o.json"), "w", encoding="utf-8") as f:
+                f.write('{"name": "r", "operation-type": "refresh", {% if t is defined %}"request-timeout": {{ t }},{% endif %} '
+                        '"index": "i"}')
+            issues = []
+            with mock.patch.dict(workload_converter._template_vars, {"other": 1}, clear=True):
+                workload_converter._process_collected_files(src, out, issues, [])
+            with open(os.path.join(out, "operations", "o.json"), encoding="utf-8") as f:
+                text = f.read()
+        self.assertEqual([], issues)
+        self.assertEqual({"name": "r", "operation-type": "commit", "collection": "i", "request-timeout": 9},
+                         json.loads(jinja2.Environment().from_string(text).render(t=9)))

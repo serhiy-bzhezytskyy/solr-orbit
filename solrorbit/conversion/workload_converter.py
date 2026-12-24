@@ -86,7 +86,26 @@ _JINJA_RE = re.compile(
 _COLLECT_RE = re.compile(r'(benchmark\.collect\s*\(\s*parts\s*=\s*")([^"]+)(")')
 
 
-def _jinja_substitute(text: str):
+# An `{% if %}` block that stands between the members of an object: every branch is `"key": value,` (or `, "key": value`).
+_IF_BLOCK = re.compile(r'\{%-?\s*if\b.*?\{%-?\s*endif\s*-?%\}', re.S)
+_FOR_BLOCK = re.compile(r'\{%-?\s*for\b.*?\{%-?\s*endfor\s*-?%\}', re.S)
+_BLOCK_TAG = re.compile(r'\{%.*?%\}', re.S)
+_MEMBER = re.compile(r'"[\w.-]+"\s*:')
+
+
+def _member_block_style(block: str):
+    """"trailing" or "leading" (where the comma of each branch stands) for a block of conditional object members, else None."""
+    if len(re.findall(r'\{%-?\s*if\b', block)) != 1:
+        return None
+    branches = [part.strip() for part in _BLOCK_TAG.split(block) if part.strip()]
+    if branches and all(_MEMBER.match(part) and part.endswith(",") for part in branches):
+        return "trailing"
+    if branches and all(part.startswith(",") and _MEMBER.match(part[1:].lstrip()) and not part.endswith(",") for part in branches):
+        return "leading"
+    return None
+
+
+def _jinja_substitute(text: str, members: bool = False):
     """
     Replace Jinja2 tokens in *text* with JSON-safe string placeholders.
 
@@ -98,6 +117,19 @@ def _jinja_substitute(text: str):
     - full ``{% if %}…{% endif %}`` block → ``"__J_i__"`` (``was_quoted=False``)
     """
     tokens = []
+
+    if members:
+        loops = [m.span() for m in _FOR_BLOCK.finditer(text)]
+
+        def hold(m):
+            style = _member_block_style(m.group(0))
+            if style is None or any(start < m.start() < end for start, end in loops):
+                return m.group(0)
+            tokens.append((m.group(0), style))
+            held = '"__JC_%d__": 0' % (len(tokens) - 1)
+            return held + "," if style == "trailing" else ", " + held
+
+        text = _IF_BLOCK.sub(hold, text)
 
     def replacer(m):
         idx = len(tokens)
@@ -130,7 +162,11 @@ def _jinja_restore(json_text: str, tokens: list) -> str:
     """
     for idx, (original, was_quoted) in enumerate(tokens):
         placeholder_json = f'"__J_{idx}__"'
-        if was_quoted:
+        if was_quoted == "trailing":
+            json_text = re.sub(f'"__JC_{idx}__": 0,?', lambda m: original, json_text)
+        elif was_quoted == "leading":
+            json_text = re.sub(f',?\\s*"__JC_{idx}__": 0', lambda m: original, json_text)
+        elif was_quoted:
             # Was "{{expr}}" — restore with surrounding quotes
             json_text = json_text.replace(placeholder_json, f'"{original}"')
             # A placeholder a translation has written into a longer string (a range bound inside a query) has no quotes of its own
@@ -149,7 +185,23 @@ def _jinja_restore(json_text: str, tokens: list) -> str:
 _jinja_tokens = []
 
 
-def _parse_jinja_fragment(text: str, wrap_array: bool = False):
+def _members_in_place(data, tokens: list):
+    """*data* with the placeholders of conditional members first (their commas trail) or last (their commas lead) in their object,
+    so that the object stays JSON whichever branch is taken."""
+    if isinstance(data, list):
+        return [_members_in_place(item, tokens) for item in data]
+    if not isinstance(data, dict):
+        return data
+
+    def rank(key):
+        held = re.fullmatch(r"__JC_(\d+)__", key)
+        if not held:
+            return 1
+        return 0 if tokens[int(held.group(1))][1] == "trailing" else 2
+    return {key: _members_in_place(data[key], tokens) for key in sorted(data, key=rank)}
+
+
+def _parse_jinja_fragment(text: str, wrap_array: bool = False, members: bool = False):
     """
     Parse a text that may contain Jinja2 tokens as JSON.
 
@@ -160,7 +212,7 @@ def _parse_jinja_fragment(text: str, wrap_array: bool = False):
     Returns ``(parsed_value, tokens)`` or raises ``ValueError`` if the text
     cannot be parsed even after substitution.
     """
-    modified, tokens = _jinja_substitute(text)
+    modified, tokens = _jinja_substitute(text, members)
     to_parse = f"[{modified}]" if wrap_array else modified
     try:
         parsed = json.loads(to_parse)
@@ -219,7 +271,7 @@ def _serialise_jinja_fragment(data, tokens: list, wrap_array: bool = False) -> s
 
     If *wrap_array* was True, the list wrapper is stripped.
     """
-    text = json.dumps(data, indent=2)
+    text = json.dumps(_members_in_place(data, tokens), indent=2)
     if wrap_array:
         # Strip the surrounding [ … ] added by wrap_array
         text = text.strip()
@@ -2071,13 +2123,19 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                 failure = exc
                 decided = _resolve_parameter_conditions(raw)
                 if decided != raw:
+                    # conditional members stay as they are, so the run's parameters still choose them; only what cannot be held
+                    # that way is decided by the parameters of the conversion
                     try:
-                        ops_list, tokens = _parse_jinja_fragment(decided, wrap_array=True)
-                        raw, failure = decided, None
-                        issues.append(f"{subdir}/{filename}: its Jinja2 conditions were decided by the parameters given to the conversion, "
-                                      f"so the branches those parameters do not take are not in the output")
+                        ops_list, tokens = _parse_jinja_fragment(raw, wrap_array=True, members=True)
+                        failure = None
                     except ValueError:
-                        pass
+                        try:
+                            ops_list, tokens = _parse_jinja_fragment(decided, wrap_array=True)
+                            raw, failure = decided, None
+                            issues.append(f"{subdir}/{filename}: its Jinja2 conditions were decided by the parameters given to the "
+                                          f"conversion, so the branches those parameters do not take are not in the output")
+                        except ValueError:
+                            pass
             if failure is not None:
                 issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}); copied verbatim")
                 converted_ops = _convert_operations_text(raw, issues, skipped)
