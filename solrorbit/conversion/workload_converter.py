@@ -2137,7 +2137,6 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                         except ValueError:
                             pass
             if failure is not None:
-                issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}); copied verbatim")
                 converted_ops = _convert_operations_text(raw, issues, skipped)
                 merges_converted = _setup_text(converted_ops) if subdir == "test_procedures" else converted_ops
                 if subdir == "operations" and _holds_opensearch_search(merges_converted):
@@ -2145,6 +2144,8 @@ def _process_collected_files(source_dir: str, output_dir: str, issues: list, ski
                     raise ValueError(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}) and it holds a search whose body is "
                                      f"OpenSearch DSL, which a verbatim copy would ship untranslated; give the conversion the workload "
                                      f"parameters that decide its Jinja2 conditions (--workload-params)")
+                how = "copied verbatim" if merges_converted == raw else "converted as text, not as JSON"
+                issues.append(f"{subdir}/{filename}: cannot parse as JSON fragment ({failure}); {how}")
                 if merges_converted == raw:
                     shutil.copy2(src_path, dst_path)
                 else:

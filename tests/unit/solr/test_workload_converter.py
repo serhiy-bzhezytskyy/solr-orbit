@@ -7343,6 +7343,14 @@ class TestUnparseableOperationsFile(unittest.TestCase):
             self._run('{"match": {"text": "a b"}}')
         self.assertIn("--workload-params", str(caught.exception))
 
+    def test_a_file_converted_as_text_is_not_reported_as_copied(self):
+        from unittest import mock as patching
+        from solrorbit.conversion import workload_converter as wc
+        with patching.patch.object(wc, "_convert_operations_text", lambda raw, issues, skipped: raw.replace('"s"', '"t"')):
+            issues = self._run('"text:a"')
+        self.assertTrue(any("converted as text" in i for i in issues))
+        self.assertFalse(any("copied verbatim" in i for i in issues))
+
     def test_a_file_without_such_a_search_is_still_copied(self):
         issues = self._run('"text:a"')
         self.assertTrue(any("copied verbatim" in i for i in issues))
