@@ -1251,6 +1251,9 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
 _registers_embedding_model = []
 
 _UNMAPPED_DOCUMENT_FIELDS = {
+    # random-vector-bulk always sends `partition_id`; upstream maps it only under target_index_partition_metadata, and a config set
+    # cannot take a field from a run's parameter
+    ("vectorsearch", "target_index"): {"partition_id": {"type": "integer"}},
     ("treccovid_semantic_search", "treccovid"): {
         "_id": {"type": "keyword"},
         "title": {"type": "text"},
@@ -1770,7 +1773,7 @@ def _generate_configsets_from_indices(rendered_workload: dict, source_dir: str, 
             if properties and added:
                 properties = dict(properties, **added)
                 issues.append(f"configsets/{collection_name}: the schema also names {', '.join(sorted(added))}, which the documents carry "
-                              f"and the index body does not map (OpenSearch maps them from the first document)")
+                              f"and the index body, as converted, does not map")
             if properties:
                 embeddings = _embedding_fields(rendered_workload, index_body)
                 _generate_configset(collection_name, properties, output_dir, embeddings=embeddings)
@@ -5124,6 +5127,10 @@ _NO_PRE_FILTER_REASON = ("`pre_filter_shard_size` turns OpenSearch's shard pre-f
                          "parameter, so the request would be the same as its `can_match_shortcut` twin")
 
 
+_FLUSH_ONE_REASON = ("it flushes one index to disk after indexing; Solr's commit after indexing already writes the index and makes it "
+                     "searchable in one step")
+
+
 def _default_search_field(index_body: str):
     """The one field `index.query.default_field` of the index body names, or None: none, several, or a pattern."""
     found = re.search(r'"(?:index\.query\.)?default_field"\s*:\s*(\[[^\]]*\]|"[^"]*")', index_body)
@@ -5266,6 +5273,13 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
         logger.warning("Skipping operation '%s': %s", op_name, _FLUSH_ALL_REASON)
         return _exclude(op, _FLUSH_ALL_REASON, skipped)
 
+
+    path = str(op.get("path", ""))
+    held = re.fullmatch(r"__J_(\d+)__", path)
+    if held and int(held.group(1)) < len(_jinja_tokens):
+        path = _json_string(_jinja_tokens[int(held.group(1))][0])  # a string with a template expression in it is held whole
+    if op_type == "raw-request" and re.fullmatch(r"/[^/]+/_flush", path):
+        return _exclude(op, _FLUSH_ONE_REASON, skipped)
 
     if op_type == "put-settings" and _sets_only_default_timeout(op):
         return False  # not left out: _apply_default_search_timeout sets it where the procedure creates the collection
