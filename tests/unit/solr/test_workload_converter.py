@@ -26,6 +26,7 @@ import re
 import tempfile
 import unittest
 from solrorbit.conversion import workload_converter
+from solrorbit.conversion.schema import generate_schema_xml
 from unittest import mock
 
 from solrorbit.conversion import workload_converter as convert_module
@@ -467,6 +468,47 @@ class TestRenameReachesOnlyReferences(unittest.TestCase):
             self.assertEqual(1, len(skipped))
             self.assertIn("params/with_switch.json", skipped[0])
             self.assertIn("concurrent_segment_search_enabled", skipped[0])
+
+
+class TestPreFilterTwinIsLeftOut(unittest.TestCase):
+    def _kept(self, name, **change):
+        op = {"name": name, "operation-type": "search", "body": {"query": {"match_all": {}}}}
+        op.update(change)
+        with mock.patch.dict(convert_module._excluded_operations), mock.patch.dict(convert_module._skip_reasons):
+            return _convert_operation(op, [], [], "", "")
+
+    def test_the_twin_that_turns_the_pre_filter_off_is_left_out(self):
+        self.assertFalse(self._kept("sort_no_can_match_shortcut", **{"request-params": {"pre_filter_shard_size": 100000}}))
+
+    def test_the_other_twin_stays(self):
+        self.assertTrue(self._kept("sort_can_match_shortcut"))
+
+
+class TestCatchAllField(unittest.TestCase):
+    def test_one_default_field_of_the_index_is_the_default_field(self):
+        self.assertEqual("message", convert_module._default_search_field('{"index.query.default_field": ["message"]}'))
+
+    def test_several_default_fields_leave_the_catch_all(self):
+        self.assertIsNone(convert_module._default_search_field('{"index.query.default_field": ["a", "b"]}'))
+
+    def _convert_schema(self, operations):
+        with tempfile.TemporaryDirectory() as out:
+            os.makedirs(os.path.join(out, "configsets", "c"))
+            os.makedirs(os.path.join(out, "operations"))
+            schema = os.path.join(out, "configsets", "c", "schema.xml")
+            with open(schema, "w", encoding="utf-8") as f:
+                f.write(generate_schema_xml({}))
+            with open(os.path.join(out, "operations", "default.json"), "w", encoding="utf-8") as f:
+                f.write(operations)
+            convert_module._drop_unused_catch_all_field(out)
+            with open(schema, encoding="utf-8") as f:
+                return f.read()
+
+    def test_the_catch_all_goes_when_nothing_searches_it(self):
+        self.assertNotIn("_text_", self._convert_schema('{"query": "{!knn_text_to_vector f=v}text"}'))
+
+    def test_the_catch_all_stays_when_a_query_searches_it(self):
+        self.assertIn('dest="_text_"', self._convert_schema('{"params": {"df": "_text_"}}'))
 
 
 class TestCachedAggregationIsLeftOut(unittest.TestCase):

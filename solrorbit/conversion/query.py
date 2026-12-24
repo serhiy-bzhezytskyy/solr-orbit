@@ -643,6 +643,9 @@ def set_schema_fields(names) -> None:
 
 _schema_fields = set()
 # The fields a schema holds that no document carries and no request returns
+# The field a term that names none is searched in; the workload converter sets it from the index settings
+default_search_field = ["_text_"]
+
 _INTERNAL_FIELDS = {"_version_", "_root_", "_text_"}
 
 
@@ -943,8 +946,9 @@ def _translate_to_solr_json_dsl(body: dict) -> dict:
         result["params"] = dict(result.get("params", {}), minExactCount=min_exact_count)
 
     if _has_key(body.get("query"), "query_string"):
-        # OpenSearch searches every field for a term that names none; the catch-all field of the generated schema is the same set
-        result["params"] = dict(result.get("params", {}), df="_text_")
+        # OpenSearch searches the index's default field for a term that names none; without one it searches every field,
+        # which the catch-all field of the generated schema stands for
+        result["params"] = dict(result.get("params", {}), df=default_search_field[0])
 
     if "collapse" in body:
         collapse = body["collapse"]

@@ -54,7 +54,7 @@ from .field import normalize_field_name
 from . import ppl, ppl_join
 from .schema import ASF_PY_LICENSE, ASF_XML_LICENSE
 from .ingest import GEOIP_CONFIGSET_SUFFIX, GEOIP_DATABASE_DEFAULT, GEOIP_DATABASE_PROPERTY, UnsupportedPipeline, handler_name, pipeline_chain, uses_geoip
-from .query import (GEO_POINT_LATLON_SUFFIX, _translate_query_node, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
+from .query import (GEO_POINT_LATLON_SUFFIX, default_search_field, _translate_query_node, TEXT_TO_VECTOR_MODEL, set_bound_defaults, _bound_param, set_search_pipelines, set_nested_fields_present, set_nested_leaf_types,
                     set_range_fields, set_schema_fields, set_unanalysed_fields, take_translation_notes, _TRANSLATION_NOTES,
                     translate_date_math, translate_to_solr_json_dsl)
 
@@ -1066,6 +1066,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _renamed_operations.update(_METRICS_OPERATIONS)
     _sql_operations.clear()
     _excluded_operations.clear()
+    default_search_field[0] = "_text_"
     _search_pipeline_bodies.clear()
     _ingest_chains.clear()
     _ingest_refused.clear()
@@ -1150,6 +1151,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
             # One shard, as solr-orbit-workloads creates its collections, whatever the OpenSearch default is
             shards = _index_default(body_text, "number_of_shards")
             _setup["source_shards"] = shards or 1
+            default_search_field[0] = _default_search_field(body_text) or "_text_"
             if shards is not None and shards != _setup["shards"]:
                 issues.append(f"create-collection: num_shards defaults to {_setup['shards']}, as in solr-orbit-workloads; "
                               f"the OpenSearch Benchmark workload defaults number_of_shards to {shards}")
@@ -1209,6 +1211,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _take_geoip_configsets(output_dir)
     _apply_default_search_timeout(source_dir, output_dir, _setup["collection"], issues)
     _lengthen_optimize_timeout(output_dir)
+    _drop_unused_catch_all_field(output_dir)
 
     # --- Write CONVERTED.md marker ---
     todos = _workload_py_todos(output_dir, skipped, issues)
@@ -5117,6 +5120,42 @@ def _is_cached_aggregation(op, op_type):
         and body.get("size") == 0 and bool(body.get("aggs") or body.get("aggregations"))
 
 
+_NO_PRE_FILTER_REASON = ("`pre_filter_shard_size` turns OpenSearch's shard pre-filter off; Solr has no such phase and ignores the "
+                         "parameter, so the request would be the same as its `can_match_shortcut` twin")
+
+
+def _default_search_field(index_body: str):
+    """The one field `index.query.default_field` of the index body names, or None: none, several, or a pattern."""
+    found = re.search(r'"(?:index\.query\.)?default_field"\s*:\s*(\[[^\]]*\]|"[^"]*")', index_body)
+    if not found:
+        return None
+    fields = re.findall(r'"([^"]*)"', found.group(1))
+    return fields[0] if len(fields) == 1 and re.fullmatch(r"\w+", fields[0]) else None
+
+
+def _drop_unused_catch_all_field(output_dir: str):
+    """Take `_text_` and the copy of every field into it out of the schemas when nothing in the workload searches it:
+    the copy indexes each document's values a second time, which upstream's index does not do."""
+    for root, dirs, files in os.walk(output_dir):
+        dirs[:] = [d for d in dirs if d != "configsets"]
+        for entry in files:
+            if entry.endswith((".json", ".py")):
+                with open(os.path.join(root, entry), encoding="utf-8") as f:
+                    # `knn_text_to_vector` holds the same letters
+                    if re.search(r"(?<![A-Za-z0-9])_text_(?![A-Za-z0-9])", f.read()):
+                        return
+    for root, _dirs, files in os.walk(os.path.join(output_dir, "configsets")):
+        if "schema.xml" not in files:
+            continue
+        path = os.path.join(root, "schema.xml")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        text = re.sub(r'[ \t]*<field name="_text_"[^\n]*\n', "", text)
+        text = re.sub(r'\n[ \t]*<!-- Copy field for default search -->\n[ \t]*<copyField source="\*" dest="_text_" />', "", text)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
 def _convert_operation(op, issues, skipped, source_dir, output_dir):
     """Convert an operation definition dict in-place.
 
@@ -5143,6 +5182,9 @@ def _convert_operation(op, issues, skipped, source_dir, output_dir):
 
     if _is_cached_aggregation(op, op_type):
         return _exclude(op, _CACHED_AGGREGATION_REASON, skipped)
+
+    if "no_can_match" in op_name and "pre_filter_shard_size" in op.get("request-params", {}):
+        return _exclude(op, _NO_PRE_FILTER_REASON, skipped)
 
     if op_type == "reindex":
         return _convert_reindex(op, issues, skipped, output_dir)
