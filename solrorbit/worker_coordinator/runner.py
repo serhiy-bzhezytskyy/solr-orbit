@@ -1130,6 +1130,24 @@ def _drop_empty_strings(doc, keep):
         del doc[name]
 
 
+def _add_child_chunks(docs, chunk):
+    """Give each document of *docs* its child of ``child-chunk`` and return the atomic updates of those children."""
+    source, field, text_field = chunk["source"], chunk["field"], chunk["input"]
+    updates = []
+    for doc in docs:
+        for key in [k for k, v in doc.items() if v == {}]:
+            del doc[key]
+        text = doc.get(source)
+        if not text:
+            continue
+        child_id = "%s-%s-0" % (doc["id"], field)
+        doc[field] = [{"id": child_id, text_field: text}]
+        # the `set` of another field is what makes the request an atomic update; the text stays a plain value, which the
+        # vectorising processor reads as it is
+        updates.append({"id": child_id, "_root_": doc["id"], text_field: text, "chunk_ordinal": {"set": 0}})
+    return updates
+
+
 class SolrBulkIndex(SolrRunner):
     """
     Index documents from an NDJSON corpus into Solr.
@@ -1143,6 +1161,10 @@ class SolrBulkIndex(SolrRunner):
       - ``body`` or ``corpus`` — NDJSON line pairs (action + document) or bytes blob
       - ``empty-string-fields``: names of the string fields, in which an empty string is stored as a value; in any other field it
         is left out, because a numeric, date or point field refuses it
+      - ``child-chunk`` — optional ``{"source", "field", "input"}``: each document gets one child document under ``field`` that
+        holds the text of ``source`` in ``input``. After a batch is added each child is updated atomically with the same text,
+        since Solr's vectorising processor reads a document that is added or updated itself, not the children of a block.
+        An empty object is left out of such a document, because Solr reads it as a child document
       - ``coerce-integer-fields``: names of integer fields whose fraction is dropped (``"800.94"`` is stored as ``800``, as OpenSearch coerces)
       - ``epoch-date-fields`` — optional ``{field: "epoch_second" | "epoch_millis"}``: a number in one of
         these fields is sent as an ISO-8601 instant, the only form a ``pdate`` field takes
@@ -1168,8 +1190,21 @@ class SolrBulkIndex(SolrRunner):
         geo_point_fields = frozenset(params.get("geo-point-fields") or ())
         coerce_fields = frozenset(params.get("coerce-integer-fields") or ())
         empty_string_fields = frozenset(params.get("empty-string-fields") or ())
+        chunk = params.get("child-chunk")
         total_docs = 0
         errors = 0
+
+        async def send(docs):
+            """The number of documents of *docs* that were not indexed."""
+            updates = _add_child_chunks(docs, chunk) if chunk else []
+            try:
+                await _run_in_executor(sc.add, collection, docs, commit=False, commitWithin=1000, **add_options)
+                if updates:
+                    await _run_in_executor(sc.add, collection, updates, commit=False, commitWithin=1000, **add_options)
+            except pysolr.SolrError as exc:
+                logging.getLogger(__name__).error("Bulk index error on batch: %s", exc)
+                return len(docs)
+            return 0
 
         start = time.perf_counter()
 
@@ -1185,20 +1220,12 @@ class SolrBulkIndex(SolrRunner):
             batch.append(doc)
             if len(batch) >= batch_size:
                 total_docs += len(batch)
-                try:
-                    await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000, **add_options)
-                except pysolr.SolrError as exc:
-                    logging.getLogger(__name__).error("Bulk index error on batch: %s", exc)
-                    errors += len(batch)
+                errors += await send(batch)
                 batch = []
 
         if batch:
             total_docs += len(batch)
-            try:
-                await _run_in_executor(sc.add, collection, batch, commit=False, commitWithin=1000, **add_options)
-            except pysolr.SolrError as exc:
-                logging.getLogger(__name__).error("Bulk index error on final batch: %s", exc)
-                errors += len(batch)
+            errors += await send(batch)
 
         if do_commit:
             await _run_in_executor(sc.commit, collection)

@@ -7925,3 +7925,64 @@ class TestConditionsSurviveAConversionWithParameters(unittest.TestCase):
         self.assertEqual([], issues)
         self.assertEqual({"name": "r", "operation-type": "commit", "collection": "i", "request-timeout": 9},
                          json.loads(jinja2.Environment().from_string(text).render(t=9)))
+
+
+class TestAddNestedChunks(unittest.TestCase):
+    _FILES = {
+        "workload.json": '{"collections": [{"name": "c", "configset-path": "configsets/quora-dense-embedding"}]}',
+        "common_operations/create_collection.json":
+            '{"operation-type": "create-collection", "configset-path": "configsets/quora-dense-embedding"}',
+        "operations/default.json":
+            '[{"name": "index-append", "update-handler": "update/json/docs", "bulk-size": 100},\n'
+            ' {"name": "match-all", "operation-type": "search", "body": {"query": "*:*"}}]',
+        "operations/semantic_search.json":
+            '{"body": {\n  "query": "_query_:\\"{!knn_text_to_vector model=text-to-vector f=passage_embedding topK={{ k }}}what\\""}}',
+        "configsets/quora-dense-embedding/schema.xml":
+            '<schema name="quora-dense-embedding">\n  <field name="passage_embedding" type="v" />\n</schema>',
+        "configsets/quora-dense-embedding/solrconfig.xml":
+            '<config><str name="inputField">text</str><str name="outputField">passage_embedding</str></config>',
+    }
+
+    def _convert(self, tmp):
+        source, output = os.path.join(tmp, "neural_search"), os.path.join(tmp, "out")
+        os.makedirs(os.path.join(source, "params", "nested"))
+        with open(os.path.join(source, "params", "nested", "nested_semantic_search.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        for name, text in self._FILES.items():
+            path = os.path.join(output, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        issues = []
+        with mock.patch.object(convert_module, "_source_name", ["neural_search"]):
+            convert_module._add_nested_chunks(source, output, issues)
+        return output, issues
+
+    def _render(self, output, name, **params):
+        with open(os.path.join(output, name), encoding="utf-8") as f:
+            return json.loads(jinja2.Template(f.read()).render(**params))
+
+    def test_nested_run_creates_and_searches_the_chunk_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, issues = self._convert(tmp)
+            self.assertEqual(1, len(issues))
+            create = self._render(output, "common_operations/create_collection.json", nested=True)
+            workload = self._render(output, "workload.json", nested=True)
+            index, match_all = self._render(output, "operations/default.json", nested=True)
+            search = self._render(output, "operations/semantic_search.json", nested=True, k=10)["body"]
+            with open(os.path.join(output, "configsets/quora-nested-dense-embedding/schema.xml"), encoding="utf-8") as f:
+                schema = f.read()
+        self.assertEqual("configsets/quora-nested-dense-embedding", create["configset-path"])
+        self.assertEqual("configsets/quora-nested-dense-embedding", workload["collections"][0]["configset-path"])
+        self.assertEqual({"source": "text", "field": "passage_chunks", "input": "passage_chunk"}, index["child-chunk"])
+        self.assertEqual("*:* -_nest_path_:*", match_all["body"]["filter"])
+        self.assertIn("childrenOf='*:* -_nest_path_:*'}what", search["params"]["knnq"])
+        self.assertIn('name="_nest_path_"', schema)
+
+    def test_flat_run_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, _ = self._convert(tmp)
+            for name in ("workload.json", "common_operations/create_collection.json", "operations/default.json",
+                         "operations/semantic_search.json"):
+                flat = jinja2.Template(self._FILES[name]).render(k=10)
+                self.assertEqual(json.loads(flat), self._render(output, name, k=10), name)

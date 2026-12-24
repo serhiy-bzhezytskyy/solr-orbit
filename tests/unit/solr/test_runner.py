@@ -337,6 +337,27 @@ class TestSolrBulkIndex(unittest.TestCase):
         self.assertEqual(3, len(added_docs))
 
 
+class TestSolrBulkIndexChildChunk(unittest.TestCase):
+    CHUNK = {"source": "text", "field": "chunks", "input": "chunk_text"}
+
+    def _run(self, docs, **mock):
+        mock_sc = MagicMock()
+        mock_sc.add.configure_mock(**(mock or {"return_value": None}))
+        params = {"collection": "test", "corpus": [json.dumps(d) for d in docs], "bulk-size": 500, "child-chunk": self.CHUNK}
+        result = _run(SolrBulkIndex()(mock_sc, params))
+        return result, [c[0][1] for c in mock_sc.add.call_args_list]
+
+    def test_the_block_is_added_and_each_child_is_then_updated_with_its_text(self):
+        _, sent = self._run([{"id": "1", "text": "a b", "metadata": {}}, {"id": "2", "text": ""}])
+        self.assertEqual([[{"id": "1", "text": "a b", "chunks": [{"id": "1-chunks-0", "chunk_text": "a b"}]}, {"id": "2"}],
+                          [{"id": "1-chunks-0", "_root_": "1", "chunk_text": "a b", "chunk_ordinal": {"set": 0}}]], sent)
+
+    def test_a_failed_update_of_the_children_fails_the_batch(self):
+        import pysolr
+        result, _ = self._run([{"id": "1", "text": "a"}], side_effect=[None, pysolr.SolrError("no")])
+        self.assertEqual((0, 1), (result["weight"], result["error-count"]))
+
+
 class TestSolrBulkIndexEmptyStrings(unittest.TestCase):
     def _added(self, doc, **extra):
         mock_sc = MagicMock()
