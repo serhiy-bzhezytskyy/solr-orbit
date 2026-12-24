@@ -3091,6 +3091,25 @@ class TestDescriptions(unittest.TestCase):
         with open(os.path.join(out, "p.json"), encoding="utf-8") as f:
             self.assertEqual("OpenSearch PPL queries on Solr default settings", json.load(f)["description"])
 
+    def test_a_description_that_solr_does_not_hold_is_replaced_for_its_workload_only(self):
+        from solrorbit.conversion import workload_converter as wc
+        text = '{"description": "PPL queries against the OpenSearch analytics engine", "x": {"description": "kept"}}'
+        previous = wc._source_name[0]
+        try:
+            for name, expected in (("tpch_sf_100", wc._WORKLOAD_DESCRIPTIONS["tpch_sf_100"]),
+                                   ("other", "PPL queries against the OpenSearch analytics engine")):
+                out = tempfile.mkdtemp()
+                with open(os.path.join(out, "workload.json"), "w", encoding="utf-8") as f:
+                    f.write(text)
+                wc._source_name[0] = name
+                wc._describe_workload(out)
+                with open(os.path.join(out, "workload.json"), encoding="utf-8") as f:
+                    read = json.load(f)
+                self.assertEqual(expected, read["description"])
+                self.assertEqual("kept", read["x"]["description"])
+        finally:
+            wc._source_name[0] = previous
+
     def test_a_converted_workload_has_no_data_url_and_says_solr(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src, dst = os.path.join(tmpdir, "w"), os.path.join(tmpdir, "out")

@@ -1191,6 +1191,7 @@ def _convert_into(source_dir: str, output_dir: str, workload_params: dict | None
     _drop_inert_keys(output_dir)
     _rename_corpus_target(output_dir)
     _name_solr_in_descriptions(output_dir)
+    _describe_workload(output_dir)
     _sort_indexes(output_dir, issues, source_dir)
     _fast_indexes(output_dir, issues)
     _write_tasks_per_collection(output_dir)
@@ -2574,6 +2575,27 @@ _DESCRIPTION = re.compile(r'("description"\s*:\s*")((?:[^"\\]|\\.)*)(")')
 # OpenSearch followed by the name of one of its own features: "PPL" is its query language and "analytics engine" what runs it.
 # Solr has neither, so "Solr PPL" and "Solr analytics engine" would state something false.
 _OPENSEARCH_NAME = re.compile(r"\bOpenSearch\b(?!\s+(?:PPL|analytics engine)\b)")
+
+
+# Descriptions that stay wrong after OpenSearch is named Solr: they name an engine or a feature the converted workload does not run on.
+_WORKLOAD_DESCRIPTIONS = {
+    "tpch_sf_100": "TPC-H scale factor 100 (8 tables, 866,037,932 rows), the queries run as Solr streaming expressions",
+    "vectorsearch": "Benchmark vector search performance of Solr's dense vector fields",
+}
+
+
+def _describe_workload(output_dir: str):
+    """Replace the workload's own description where upstream's does not hold for Solr."""
+    description = _WORKLOAD_DESCRIPTIONS.get(_source_name[0])
+    path = os.path.join(output_dir, "workload.json")
+    if description is None or not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    new_text = _DESCRIPTION.sub(lambda m: m.group(1) + description + m.group(3), text, count=1)
+    if new_text != text:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_text)
 
 
 def _name_solr_in_descriptions(output_dir: str):
