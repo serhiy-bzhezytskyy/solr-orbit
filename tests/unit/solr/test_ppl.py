@@ -189,8 +189,8 @@ class TestPplToSql(unittest.TestCase):
         expr = unquote_plus(path)
         self.assertIn("/stream?", path)
         self.assertNotIn("c:{10", expr)
-        self.assertIn('having(hashRollup(', expr)
-        self.assertIn('gt(count(*),10)), by="count(*) desc")', expr)
+        self.assertIn('having(rollup(', expr)
+        self.assertIn('gt(count(*),10)), sort="count(*) desc")', expr)
 
     def test_the_average_length_of_a_string_with_a_condition_on_the_count(self):
         path, _ = ppl.request("source = T | where u != '' | stats avg(length(u)) as l, count() as c by k | where c > 100 "
@@ -198,7 +198,7 @@ class TestPplToSql(unittest.TestCase):
         expr = unquote_plus(path)
         self.assertIn('if(isNull(u),0,sub(length(split(coalesce(u,"-"),"")),1)) as u_length', expr)
         self.assertIn("gt(c,100)", expr)
-        self.assertIn('by="l desc"', expr)
+        self.assertIn('sort="l desc"', expr)
 
     def test_several_assignments_in_one_eval_make_group_keys(self):
         path, _ = ppl.request("source = T | eval `ip - 1` = ip - 1, `ip - 2` = ip - 2 | stats count() as c by ip, `ip - 1`, `ip - 2` "
@@ -364,9 +364,22 @@ class TestStatementsTheSqlHandlerCannotRunBecomeStreamingExpressions(unittest.Te
     def test_a_grouping_by_integer_keys_sorts_by_the_count_only_and_says_which_keys_it_left_out(self):
         expr, _, note = self._expr("source = T | stats count() as c by a, b | sort - c, a, b", integers={"a"}, numeric={"a"})
         self.assertIn('by="count(*) desc,b asc"', expr)
-        self.assertIn("hashRollup(", expr)
+        self.assertIn('rollup(search(', expr)
         self.assertIn("numeric group keys a", note)
         self.assertNotIn("a asc", expr.split("by=")[1])
+
+    def test_grouped_fields_are_read_in_the_order_of_every_key_one_group_at_a_time(self):
+        expr, _, _ = self._expr("source = T | stats count() as c by a, b | sort - c, a, b | head 5", integers={"a"}, numeric={"a"})
+        self.assertIn('sort="a asc,b asc", qt="/export"', expr)
+        self.assertTrue(expr.startswith("top(n=5, rollup("), expr)
+
+    def test_a_numeric_key_that_some_documents_lack_keeps_the_groups_in_memory(self):
+        # /export sorts a missing number as 0, so the two groups would interleave
+        ppl.set_optional_keys(("a",))
+        self.addCleanup(ppl.set_optional_keys, ())
+        expr, _, _ = self._expr("source = T | stats count() as c by a, b | sort - c, a, b", integers={"a"}, numeric={"a"})
+        self.assertIn("hashRollup(", expr)
+        self.assertNotIn('sort="a asc,b asc"', expr)
 
     def test_a_sort_on_numeric_keys_alone_is_refused(self):
         with self.assertRaises(ppl.PplUntranslatable):

@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A PPL query of OpenSearch's SQL plugin, written as a statement of Solr's SQL handler.
+"""A PPL query of OpenSearch's SQL plugin, written as a statement of Solr's SQL handler or, where that cannot run it, as a
+streaming expression (or a select request, for a selection of every field).
 
 PPL is a pipe of commands (``source = idx | where ... | stats ... by ... | sort ... | head N``). The part of it that Solr's SQL
 handler can say is a selection, a grouping with ``count``, ``sum``, ``min``, ``max``, ``avg`` and distinct count, a sort and a limit.
 Anything else (``eval``, ``join``, ``span``, a function call in an aggregate or in a group key) is refused with the reason, and the
-operation stays out of the conversion.
+operation stays out of the conversion. ``request`` chooses between the forms; ``to_stream`` documents the streaming side.
 
 Conventions that Solr's SQL needs and PPL does not have:
 
@@ -1414,9 +1415,12 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         keys, constant, first = ["all_rows"], ["val(1) as all_rows"], used[0]
     else:
         first = real[0] if real else next(iter(spans.values())).field if spans else (case_fields + read_fields)[0]
+    # Sorted by every group key, the stream is read one group at a time (rollup); hashRollup and sort() hold all the groups, which a key
+    # that is nearly one per document does not fit in the heap. /export cannot sort by a computed key, and it sorts a missing number as 0.
+    by_keys = not one_group and not flagged and keys == real and not any(k in numeric and k in _OPTIONAL_KEYS for k in keys)
     search = 'search(JJ_COLLECTION, q=%s, fl=%s, sort=%s, qt="/export")' % (
         _stream_quoted(q), _stream_quoted(_fl(real + [s.field for s in spans.values()] + case_fields + read_fields + metric_fields + [f for v in used_evals.values() for f in (v.fields if isinstance(v, _Computed) else [v[0]])])),
-        _stream_quoted("%s asc" % first))
+        _stream_quoted(",".join("%s asc" % k for k in keys) if by_keys else "%s asc" % first))
     if epochs or spans or used_evals or case_keys or computed_keys or present or constant or flagged:
         search = "select(%s, %s)" % (search, ", ".join(list(dict.fromkeys(real + [m for m in metric_fields if m not in epochs]))
                                                          + ["if(isNull(%s),0,1) as %s_set" % (k, k) for k in flagged]
@@ -1426,7 +1430,7 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
                                                          + list(dict.fromkeys(present)) + constant
                                                          + ["mult(floor(div(epoch(%s),%d)),%d) as %s" % (s.field, s.millis, s.millis, s.name)
                                                             for s in spans.values()]))
-    rolled = "hashRollup(%s, over=%s, %s)" % (search, _stream_quoted(",".join(keys + ["%s_set" % k for k in flagged])), ", ".join(dict.fromkeys(metrics)))
+    rolled = "%s(%s, over=%s, %s)" % ("rollup" if by_keys else "hashRollup", search, _stream_quoted(",".join(keys + ["%s_set" % k for k in flagged])), ", ".join(dict.fromkeys(metrics)))
     if averages:
         rolled = "select(%s, %s)" % (rolled, ", ".join(keys + ["%s as %s" % pair for pair in columns.items()] + list(averages.values())))
     for condition in filters:
@@ -1435,7 +1439,8 @@ def to_stream(query, integer_fields=(), numeric_fields=None, date_fields=(), win
         if filters or order or limit is not None or after or len(keys) != 2:
             raise PplUntranslatable("only a timechart with nothing after it is read")
         return _fold_series(rolled, q, keys[1]), collection, jinja, []
-    if order:
+    # top() orders and keeps the first n itself
+    if order and not (by_keys and limit is not None):
         rolled = "sort(%s, by=%s)" % (rolled, _stream_quoted(order))
     if limit is not None:
         rolled = "top(n=%d, %s, sort=%s)" % (n, rolled, _stream_quoted(order))
