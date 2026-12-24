@@ -1251,6 +1251,14 @@ class SolrBulkIndex(SolrRunner):
 # Runner: search
 # ---------------------------------------------------------------------------
 
+def _json_request_path(collection, body):
+    """The handler of a JSON request: ``/combined`` for one that asks Solr's combiner to merge its queries, ``/query`` otherwise.
+    A config set registers ``CombinedQuerySearchHandler`` under ``/combined`` only, because with more than one shard that handler
+    answers a request without the combiner with HTTP 500."""
+    combined = str((body.get("params") or {}).get("combiner", "")).lower() == "true"
+    return f"/solr/{collection}/{'combined' if combined else 'query'}"
+
+
 class SolrSearch(SolrRunner):
     """
     Execute a Solr search query.
@@ -1258,6 +1266,7 @@ class SolrSearch(SolrRunner):
     - Classic Solr params: ``q``, ``fl``, ``rows``, ``fq``, ``sort``, ``request-params``
     - Solr JSON Query body: when ``body`` is present, POSTs it to ``/solr/{collection}/query``
       using the `Solr JSON Request API <https://solr.apache.org/guide/solr/latest/query-guide/json-request-api.html>`_.
+      A body with ``params.combiner`` true goes to ``/solr/{collection}/combined``.
     """
 
     async def __call__(self, client, params):
@@ -1269,7 +1278,7 @@ class SolrSearch(SolrRunner):
         body = params.get("body")
         if body is not None:
             resp = await _run_in_executor(
-                sc.raw_request, "POST", f"/solr/{collection}/query", body,
+                sc.raw_request, "POST", _json_request_path(collection, body), body,
                 {"Content-Type": "application/json"}
             )
             resp.raise_for_status()
@@ -1627,7 +1636,7 @@ class SolrSampledSearch(SolrRunner):
             pick = {"query": sample.get("query", "*:*"), "limit": sample["size"], "fields": key, "sort": "score desc"}
             if sample.get("filter"):
                 pick["filter"] = sample["filter"]
-        resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/query", pick, headers)
+        resp = await _run_in_executor(client.raw_request, "POST", _json_request_path(collection, pick), pick, headers)
         resp.raise_for_status()
         ids = [doc[key] for doc in resp.json().get("response", {}).get("docs", [])]
         # a query that matches nothing has an empty sample, and the statistics over it are asked for all the same: a task that
@@ -1637,7 +1646,7 @@ class SolrSampledSearch(SolrRunner):
         body.pop("filter", None)
         if "fore" in body.get("params", {}):
             body["params"] = dict(body["params"], fore=in_sample)
-        resp = await _run_in_executor(client.raw_request, "POST", f"/solr/{collection}/query", body, headers)
+        resp = await _run_in_executor(client.raw_request, "POST", _json_request_path(collection, body), body, headers)
         resp.raise_for_status()
         num_hits = resp.json().get("response", {}).get("numFound", 0)
         return {"weight": 1, "unit": "ops", "hits": num_hits, "hits-total": num_hits, "took": time.perf_counter() - start}

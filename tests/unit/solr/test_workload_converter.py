@@ -6643,7 +6643,8 @@ class TestHybridQuery(unittest.TestCase):
     def test_the_config_set_of_a_workload_with_a_hybrid_query_runs_the_combiner(self):
         config = convert_module._minimal_solrconfig(combiner=True)
         self.assertIn('<searchComponent class="solr.CombinedQueryComponent" name="combined_query"/>', config)
-        self.assertIn('name="/query" class="solr.CombinedQuerySearchHandler"', config)
+        self.assertIn('name="/combined" class="solr.CombinedQuerySearchHandler"', config)
+        self.assertIn('name="/query" class="solr.SearchHandler"', config)
         self.assertIn('name="/query" class="solr.SearchHandler"', convert_module._minimal_solrconfig())
 
     def test_the_default_procedure_of_a_workload_that_names_none_is_the_preferred_one(self):

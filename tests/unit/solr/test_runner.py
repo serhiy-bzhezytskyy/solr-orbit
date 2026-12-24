@@ -836,6 +836,12 @@ class TestSolrSampledSearch(unittest.TestCase):
         self.assertEqual("{!terms f=id}1,2", sc.raw_request.call_args_list[1][0][2]["query"])
         self.assertNotIn("shards.rows", request["params"])
 
+    def test_the_combined_request_goes_to_its_own_handler_and_the_statistics_to_query(self):
+        request = {"queries": {"q0": "a"}, "params": {"combiner": True, "combiner.query": ["q0"]}}
+        sc, _ = self._run(["1"], {"request": request, "size": 10})
+        self.assertEqual(["/solr/c/combined", "/solr/c/query"],
+                         [call[0][1].replace(call[0][1].split("/")[2], "c") for call in sc.raw_request.call_args_list])
+
     def test_a_shards_rows_of_the_request_is_kept(self):
         request = {"queries": {"q0": "a"}, "params": {"combiner": True, "shards.rows": 50}}
         sc, _ = self._run(["1"], {"request": request, "size": 1000})

@@ -6102,14 +6102,17 @@ def _minimal_solrconfig(flatten_documents: bool = False, embeddings=(), combiner
     of the collection's text-to-vector store, and the knn_text_to_vector parser is registered."""
     config = _MINIMAL_SOLRCONFIG
     if combiner:
-        # the handler of the JSON requests answers a request with `combiner=true` by running each of its queries and merging the lists;
-        # a request without it is answered as the plain handler does
+        # a request with `combiner=true` runs each of its queries and merges the lists. Its handler has a path of its own, since with
+        # more than one shard it answers a request without the combiner with HTTP 500, so `/query` stays the plain handler
         config = config.replace('<requestHandler name="/query" class="solr.SearchHandler">',
                                 '<searchComponent class="solr.CombinedQueryComponent" name="combined_query"/>\n'
-                                '  <requestHandler name="/query" class="solr.CombinedQuerySearchHandler">')
+                                '  <requestHandler name="/combined" class="solr.CombinedQuerySearchHandler">\n'
+                                '    <lst name="defaults">\n      <str name="wt">json</str>\n    </lst>\n'
+                                '  </requestHandler>\n'
+                                '  <requestHandler name="/query" class="solr.SearchHandler">')
     if _has_default_timeout:
         # the parameter sets that set-default-search-timeout writes
-        for handler, params in (("/select", "_SELECT"), ("/query", "_QUERY")):
+        for handler, params in (("/select", "_SELECT"), ("/query", "_QUERY"), ("/combined", "_QUERY")):
             config = re.sub(r'(<requestHandler name="%s" class="[^"]+")>' % handler, r'\1 useParams="%s">' % params, config)
     if embeddings:
         return config.replace("</config>", _EMBEDDING_PARSER + _embedding_chain(embeddings, flatten_documents) + "</config>")
