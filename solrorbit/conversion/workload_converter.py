@@ -378,8 +378,7 @@ _SOLR_TERMS = (
 # The test procedure that runs the significant_text operations is named after the aggregation too.
 # PPL is OpenSearch's language: what Solr runs is a statement of its SQL handler (or a streaming expression, or a select request), as the
 # operations are named; the procedures that run them are named by the same word
-_SOLR_TEST_PROCEDURES = {"significant-text": "relatedness", "ppl": "sql", "ppl-test": "sql-test",
-                         "datafusion-ppl": "sql"}
+_SOLR_TEST_PROCEDURES = {"significant-text": "relatedness", "ppl": "sql", "ppl-test": "sql-test"}
 _renamed_operations = {}
 # Operations written as a statement of Solr's SQL handler (a PPL query translated); a procedure that runs one needs the module sql
 _sql_operations = set()
@@ -402,6 +401,8 @@ _NEURAL_MM = ("its search is a `neural` query whose text and image a model behin
 
 # Test procedures that exist only for something Solr cannot do, by (the workload's collection, procedure name)
 _EXCLUDED_PROCEDURES = {
+    ("clickbench", "datafusion-ppl"):
+        "upstream runs the queries of the `clickbench` procedure a second time for DataFusion, an engine of OpenSearch",
     ("vectorsearch", "grpc-no-train-test"):
         "it searches over OpenSearch's gRPC transport (the proto-search operation); Solr has no gRPC search endpoint",
     ("vectorsearch", "grpc-no-train-test-index-only"):
@@ -2312,7 +2313,6 @@ def _rename_test_procedures(output_dir: str, renames: dict):
 # What the procedures of the PPL operations say about themselves in OpenSearch's words, and what Solr's are
 _PPL_DESCRIPTION_WORDS = (
     ("runs PPL (Piped Processing Language) queries", "runs the PPL queries of the original, written as Solr requests (SQL handler, streaming expressions, select handler)"),
-    (" Specific to the datafusion branch.", ""),   # DataFusion is an engine of OpenSearch
     ("runs OpenSearch PPL queries", "runs the PPL queries of the original, written as Solr requests (SQL handler, streaming expressions, select handler)"),
     (" Requires the SQL plugin to be installed.", ""),
     ("runs a single PPL query to test SQL plugin availability", "runs a single query to test that the module sql is available"),
