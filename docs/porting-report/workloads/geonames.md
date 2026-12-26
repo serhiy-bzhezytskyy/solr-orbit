@@ -2,6 +2,8 @@
 
 Search, facets, sorting and scoring over structured place records. The operations are term and phrase search, a terms bucket with a sum and sorted paging. Others score by a function of a number and of a distance, written in Painless (the scripting language of OpenSearch) or as a function. The last two ask for 50,000 terms buckets and for significant text. The corpus is the GeoNames dump of 2017-04-27 with 11,396,503 places (265 MB compressed). The whole corpus was compared.
 
+**Earlier work.** The workload was ported by hand in earlier pull requests, and the converter's output is merged with it. Six operations (two Painless scripts, two function scores and two sampled relatedness queries) were added on top. The cached country facet is left out because Solr caches no facet result.
+
 ## Test procedures
 
 Five test procedures: `append-no-conflicts` (default), `append-no-conflicts-index-only`, `append-sorted-no-conflicts`, `append-fast-with-conflicts` and `significant-text`. The Kafka pull-ingestion procedure is not ported, because Solr has no such ingestion.

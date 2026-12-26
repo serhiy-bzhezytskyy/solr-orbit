@@ -2,6 +2,8 @@
 
 Yellow taxi trips of New York City in 2015: range filters, date and numeric buckets with sub-metrics, time zones, and sorts. The corpus has 165,346,692 trips (4.8 GB compressed). The comparison used the first 5,000,000. The Solr tree adds one geo query (`trip_query_boolean`) that has no upstream counterpart.
 
+**Earlier work.** The workload was ported by hand in earlier pull requests, and the converter's output is merged with it. The operation `trip_query_boolean` was added by Deepti Bharadwaj. It now lives in `operations/extra.json`, and its circles are written as `Intersects(BUFFER(...)) distErrPct=0`, because `geofilt` on this field type matches more than the circle.
+
 ## Test procedures
 
 Six test procedures, among them `append-no-conflicts` (default), a sorted form, `update` and two longevity runs. The searchable snapshot procedure is not ported, because Solr has no counterpart.
