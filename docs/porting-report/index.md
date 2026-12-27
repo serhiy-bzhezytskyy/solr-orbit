@@ -43,6 +43,7 @@ Key: Compared = Equal + Equal, known difference + Different. "Not ported" counts
 
 - [Glossary](glossary.md)
 - [How it was tested](how-it-was-tested.md)
+- [How the engines were set up](how-the-engines-were-set-up.md)
 - [How the engine works](how-the-engine-works.md)
 - [Differences between the engines](differences.md)
 - [Workloads](workloads/index.md)
