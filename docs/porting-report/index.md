@@ -46,6 +46,13 @@ Key: Compared = Equal + Equal, known difference + Different. "Not ported" counts
 - [How the engines were set up](how-the-engines-were-set-up.md)
 - [How the engine works](how-the-engine-works.md)
 - [Differences between the engines](differences.md)
+- [What to watch when moving a workload to Solr](porting-checklist.md)
+- [Running the same workloads from OpenSearch Benchmark](running-from-opensearch-benchmark.md)
 - [Workloads](workloads/index.md)
+- [What the workloads exercise in Solr and OpenSearch](what-the-workloads-exercise.md)
 - [Data access](data-access.md)
 - [What is next](what-is-next.md)
+
+## Related work
+
+- [ClickBench](clickbench.md): a Solr entry for a public analytics benchmark, outside this conversion.
