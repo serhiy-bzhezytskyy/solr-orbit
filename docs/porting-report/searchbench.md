@@ -1,6 +1,6 @@
 # SearchBench
 
-[SearchBench](https://github.com/serenedb/searchbench) is a public benchmark of search engines: 92 queries on OpenTelemetry logs. Apache Solr is not in it. A Solr adapter was written and run locally. It has not been proposed to the benchmark yet.
+[SearchBench](https://github.com/serenedb/searchbench) is a public benchmark of search engines: 92 queries on OpenTelemetry logs. Apache Solr is not in it. A Solr adapter is proposed in [pull request #46](https://github.com/serenedb/searchbench/pull/46), which is open.
 
 It is separate from the OpenSearch Benchmark workloads in this report.
 
@@ -31,6 +31,10 @@ One run with the benchmark's own driver, Solr 10.1.0 and then OpenSearch 3.10.1 
 The geometric mean over the 83 queries that both run is 1.08 times higher for Solr.
 
 10 million rows cover 18 seconds of logs, so the time filters in the queries keep almost everything. This run says little about them. Index size depends on how far segment merging has got: between runs it was 1.0 to 1.2 GB for Solr and 1.3 to 1.6 GB for OpenSearch.
+
+## 100 million rows
+
+Solr alone, the same setup: the 100 million rows loaded into one core (15 GB of index), and all 92 queries finished, the slowest first run in 2.6 s. The answers were not compared at this size, and OpenSearch was not run.
 
 ## Where the differences come from
 
