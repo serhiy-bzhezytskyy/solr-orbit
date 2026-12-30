@@ -56,3 +56,4 @@ Key: Compared = Equal + Equal, known difference + Different. "Not ported" counts
 ## Related work
 
 - [ClickBench](clickbench.md): a Solr entry for a public analytics benchmark, outside this conversion.
+- [SearchBench](searchbench.md): Solr answers to a public search benchmark on logs, outside this conversion.
